@@ -14,6 +14,8 @@
 
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Dict, Any, List, Optional, TypeVar, Generic
 from abc import abstractmethod
 
@@ -42,42 +44,33 @@ class ToolUsingAgent(LangGraphAgent[T]):
 
     def __init__(self, agent_name: str = "ToolUsingAgent"):
         super().__init__(agent_name=agent_name)
-        self._agent_tools: Optional[AgentTools] = None
-        self._file_service = None  # SandboxFileService 实例
+        self._tool_context = ContextVar(f"{agent_name}_tool_context", default=None)
 
-    def set_file_service(self, file_service):
-        """设置 SandboxFileService 实例（用于 Sandbox 模式）"""
-        self._file_service = file_service
-        # 如果已有 AgentTools 实例，需要重新创建
-        if self._agent_tools is not None:
-            self._agent_tools = None
+    @contextmanager
+    def tool_context(self, file_service=None):
+        token = self._tool_context.set((file_service, {}))
+        try:
+            yield
+        finally:
+            self._tool_context.reset(token)
+
+    @property
+    def _agent_tools(self) -> Optional[AgentTools]:
+        context = self._tool_context.get()
+        return next(reversed(context[1].values()), None) if context else None
 
     def _get_agent_tools(self, project_path: str, pipeline_id: int = 0) -> AgentTools:
-        """获取或创建 AgentTools 实例"""
-        # 【权限控制】根据 Agent 名称确定角色
-        agent_role = None
-        if "repair" in self.agent_name.lower():
-            agent_role = "repairer"
-
-        logger.info(
-            f"[{self.agent_name}] _get_agent_tools: agent_name={self.agent_name!r}, "
-            f"agent_role={agent_role!r}, "
-            f"cached_role={self._agent_tools._agent_role if self._agent_tools else None!r}, "
-            f"will_recreate={self._agent_tools is None or self._agent_tools.project_path != project_path or self._agent_tools._pipeline_id != pipeline_id or (self._agent_tools._agent_role != agent_role)}"
-        )
-
-        if (self._agent_tools is None or
-            self._agent_tools.project_path != project_path or
-            self._agent_tools._pipeline_id != pipeline_id or
-            self._agent_tools._agent_role != agent_role):
-            self._agent_tools = get_agent_tools(
+        context = self._tool_context.get()
+        file_service, tools = context if context else (None, {})
+        key = (project_path, pipeline_id)
+        if key not in tools:
+            tools[key] = get_agent_tools(
                 project_path,
-                file_service=self._file_service,
+                file_service=file_service,
                 pipeline_id=pipeline_id,
-                agent_role=agent_role
+                agent_role="repairer" if "repair" in self.agent_name.lower() else None,
             )
-            logger.info(f"[{self.agent_name}] AgentTools 已重新创建, agent_role={agent_role!r}")
-        return self._agent_tools
+        return tools[key]
 
     async def _call_llm_with_tools(
         self,

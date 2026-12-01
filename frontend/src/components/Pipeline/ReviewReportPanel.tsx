@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState } from 'react';
 import {
   ShieldCheck,
   AlertTriangle,
@@ -164,25 +164,17 @@ export function ReviewReportPanel({ report }: ReviewReportPanelProps) {
 
   const { issues, overall_assessment, improvement_suggestions, risk_level, approval_recommendation } = report;
 
-  // 过滤问题
-  const filteredIssues = useMemo(() => {
-    return issues.filter((issue) => {
-      const severityMatch = severityFilter === 'all' || issue.severity === severityFilter;
-      const categoryMatch = categoryFilter === 'all' || issue.category === categoryFilter;
-      return severityMatch && categoryMatch;
-    });
-  }, [issues, severityFilter, categoryFilter]);
-
-  // 统计
-  const stats = useMemo(() => {
-    return {
-      critical: issues.filter((i) => i.severity === 'critical').length,
-      high: issues.filter((i) => i.severity === 'high').length,
-      medium: issues.filter((i) => i.severity === 'medium').length,
-      low: issues.filter((i) => i.severity === 'low').length,
-      total: issues.length,
-    };
-  }, [issues]);
+  const filteredIssues = issues.filter(issue =>
+    (severityFilter === 'all' || issue.severity === severityFilter) &&
+    (categoryFilter === 'all' || issue.category === categoryFilter)
+  );
+  const stats = {
+    critical: issues.filter(issue => issue.severity === 'critical').length,
+    high: issues.filter(issue => issue.severity === 'high').length,
+    medium: issues.filter(issue => issue.severity === 'medium').length,
+    low: issues.filter(issue => issue.severity === 'low').length,
+    total: issues.length,
+  };
 
   const toggleIssue = (index: number) => {
     const newExpanded = new Set(expandedIssues);

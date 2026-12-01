@@ -97,11 +97,11 @@ class AgentToolsCore:
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     # 【优化】增加超时时间到 30 秒，给 find 更多时间
                     future = executor.submit(
-                        lambda: asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=30))
+                        lambda: asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=30, unprivileged=True))
                     )
                     exec_result = future.result(timeout=60)
             except RuntimeError:
-                exec_result = asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=30))
+                exec_result = asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=30, unprivileged=True))
 
             matches = []
             if exec_result.exit_code == 0:
@@ -187,11 +187,11 @@ class AgentToolsCore:
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     # 【优化】增加超时时间到 30 秒
                     future = executor.submit(
-                        lambda: asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=30))
+                        lambda: asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=30, unprivileged=True))
                     )
                     exec_result = future.result(timeout=60)
             except RuntimeError:
-                exec_result = asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=30))
+                exec_result = asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=30, unprivileged=True))
 
             matches = []
             if exec_result.exit_code == 0:
@@ -393,21 +393,16 @@ class AgentToolsCore:
                 logger.error(f"[replace_lines] {error_msg}")
                 return json.dumps({"success": False, "file": file_path, "error": error_msg, "error_type": "invalid_token"})
 
-            current_content = cached.get("content", "")
-            if search_block not in current_content:
-                from difflib import SequenceMatcher
-                similarity = SequenceMatcher(None, search_block, current_content).ratio()
-                error_msg = (
-                    f"search_block 与文件内容不匹配。\n"
-                    f"相似度: {similarity:.2%}\n"
-                    f"请重新使用 read_file 工具读取文件，确保 search_block 精确匹配当前内容。"
-                )
-                logger.error(f"[replace_lines] {error_msg}")
-                if pipeline_id:
-                    await push_log(pipeline_id, "warning", f"文件替换失败: {file_path} - search_block 不匹配", stage="CODING")
-                return json.dumps({"success": False, "file": file_path, "error": error_msg, "error_type": "search_mismatch", "similarity": similarity})
+            from app.utils.file_operation_utils import replace_unique
+            from app.service.sandbox_workspace import content_hash
 
-            new_content = current_content.replace(search_block, replace_block, 1)
+            current_content = cached.get("content", "")
+            new_content = replace_unique(current_content, search_block, replace_block)
+            if new_content is None:
+                return json.dumps({
+                    "success": False, "file": file_path,
+                    "error": "search_block must match exactly once", "error_type": "search_mismatch",
+                })
 
             if file_path.endswith('.py'):
                 try:
@@ -417,9 +412,16 @@ class AgentToolsCore:
                     logger.error(f"[replace_lines] {error_msg}")
                     return json.dumps({"success": False, "file": file_path, "error": error_msg, "error_type": "syntax_error"})
 
-            full_path = Path(self.project_path) / clean_path
-            full_path.parent.mkdir(parents=True, exist_ok=True)
-            full_path.write_text(new_content, encoding='utf-8')
+            if self._file_service:
+                receipt = await self._file_service.write_file(
+                    file_path, new_content, expected_hash=content_hash(current_content)
+                )
+                if not receipt.get("success"):
+                    return json.dumps(receipt)
+            else:
+                full_path = Path(self.project_path) / clean_path
+                full_path.parent.mkdir(parents=True, exist_ok=True)
+                full_path.write_text(new_content, encoding="utf-8")
 
             self._file_cache[file_path] = {
                 "read_token": read_token,

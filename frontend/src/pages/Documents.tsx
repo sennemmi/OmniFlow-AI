@@ -90,10 +90,10 @@ export function Documents() {
       {/* 右侧内容 */}
       <main className="flex-1 bg-white rounded-xl border border-gray-200 shadow-lg overflow-hidden">
         <div className="h-full overflow-y-auto">
-          {activeSection === 'getting-started' && <GettingStartedContent onCopy={handleCopyCode} copiedCode={copiedCode} />}
+          {activeSection === 'getting-started' && <GettingStartedContent />}
           {activeSection === 'guides' && <GuidesContent />}
           {activeSection === 'api' && <ApiContent onCopy={handleCopyCode} copiedCode={copiedCode} />}
-          {activeSection === 'cli' && <CliContent onCopy={handleCopyCode} copiedCode={copiedCode} />}
+          {activeSection === 'cli' && <CliContent />}
         </div>
       </main>
     </div>
@@ -101,7 +101,7 @@ export function Documents() {
 }
 
 // 快速开始内容
-function GettingStartedContent({ onCopy, copiedCode }: { onCopy: (id: string, code: string) => void; copiedCode: string | null }) {
+function GettingStartedContent() {
   return (
     <div className="p-8 max-w-4xl">
       <div className="mb-8">
@@ -257,7 +257,7 @@ function ApiContent({ onCopy, copiedCode }: { onCopy: (id: string, code: string)
 }
 
 // CLI 内容
-function CliContent({ onCopy, copiedCode }: { onCopy: (id: string, code: string) => void; copiedCode: string | null }) {
+function CliContent() {
   return (
     <div className="p-8 max-w-4xl">
       <div className="mb-8">

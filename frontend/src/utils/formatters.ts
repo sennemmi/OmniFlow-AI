@@ -1,3 +1,17 @@
+import type { PipelineStage } from '@types';
+
+interface DesignOutput extends Record<string, unknown> {
+  feature_description?: string;
+  technical_design?: string;
+  logic_flow?: string;
+  api_endpoints?: Array<{ method?: string; path?: string; description?: string; request_body?: unknown; response?: unknown }>;
+  function_changes?: Array<{ action?: string; file?: string; function?: string; description?: string }>;
+  data_model_changes?: Array<{ action?: string; entity?: string; fields?: Array<{ name: string; type: string; required?: boolean }> }>;
+  dependencies?: string[];
+  affected_files?: string[];
+  estimated_effort?: string;
+}
+
 // 格式化工具函数
 
 // 从文件路径获取语言
@@ -38,7 +52,7 @@ export function getActionEmoji(action: string): string {
 }
 
 // 将 DESIGN 阶段的 JSON 结构格式化为美观的 Markdown
-export function formatDesignToMarkdown(output: Record<string, any>): string {
+export function formatDesignToMarkdown(output: DesignOutput): string {
   const sections: string[] = [];
 
   // 标题
@@ -57,7 +71,7 @@ export function formatDesignToMarkdown(output: Record<string, any>): string {
   // API 端点设计
   if (output.api_endpoints && Array.isArray(output.api_endpoints) && output.api_endpoints.length > 0) {
     sections.push('## API 设计\n');
-    output.api_endpoints.forEach((api: any, index: number) => {
+    output.api_endpoints.forEach((api, index: number) => {
       const method = api.method || 'GET';
       const path = api.path || '/';
       const description = api.description || '暂无描述';
@@ -77,7 +91,7 @@ export function formatDesignToMarkdown(output: Record<string, any>): string {
   // 函数变更
   if (output.function_changes && Array.isArray(output.function_changes) && output.function_changes.length > 0) {
     sections.push('## 函数变更\n');
-    output.function_changes.forEach((func: any, index: number) => {
+    output.function_changes.forEach((func, index: number) => {
       const action = func.action || 'modify';
       const file = func.file || 'unknown';
       const funcName = func.function || 'unknown';
@@ -92,13 +106,13 @@ export function formatDesignToMarkdown(output: Record<string, any>): string {
   // 数据模型变更
   if (output.data_model_changes && Array.isArray(output.data_model_changes) && output.data_model_changes.length > 0) {
     sections.push('## 数据模型变更\n');
-    output.data_model_changes.forEach((model: any, index: number) => {
+    output.data_model_changes.forEach((model, index: number) => {
       const action = model.action || 'modify';
       const entity = model.entity || 'unknown';
       const actionEmoji = getActionEmoji(action);
       sections.push(`${index + 1}. ${actionEmoji} **${entity}**`);
       if (model.fields && Array.isArray(model.fields)) {
-        model.fields.forEach((field: any) => {
+        model.fields.forEach((field) => {
           sections.push(`   - \`${field.name}\`: ${field.type}${field.required ? ' (必填)' : ''}`);
         });
       }
@@ -141,8 +155,8 @@ export function formatDesignToMarkdown(output: Record<string, any>): string {
 }
 
 // 从 stage output_data 中提取技术设计文档
-export function extractTechnicalDesign(stage: any): string | null {
-  const output = stage?.output_data as Record<string, any> | undefined;
+export function extractTechnicalDesign(stage: PipelineStage | null | undefined): string | null {
+  const output = stage?.output_data;
   if (!output) return null;
 
   // 针对 REQUIREMENT 阶段

@@ -4,9 +4,10 @@ Pipeline API 路由
 """
 
 import asyncio
+import json
 from typing import Optional, Dict, Any, List
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Query, Path, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request, Query, Path, BackgroundTasks, Header
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -14,7 +15,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.core.config import settings
 from app.core.database import get_session, async_session_factory
 from app.core.response import ResponseModel, success_response, error_response
-from app.core.sse_log_buffer import get_or_create_buffer, remove_buffer
+from app.core.sse_log_buffer import BufferedLog, subscribe, unsubscribe, push_log
 from app.core.logging import error, info, warning
 from app.service.pipeline import PipelineService
 
@@ -107,11 +108,14 @@ class PipelineStageInfo(BaseModel):
 
 
 class PipelineDeliveryInfo(BaseModel):
-    """Pipeline 交付物信息（仅成功状态返回）"""
+    """Pipeline 交付物及可重试失败信息。"""
     git_branch: Optional[str] = Field(None, description="Git 分支名")
     commit_hash: Optional[str] = Field(None, description="Git 提交哈希")
     pr_url: Optional[str] = Field(None, description="Pull Request URL")
     pr_created: bool = Field(False, description="是否已创建 PR")
+    retryable: bool = False
+    error_message: Optional[str] = None
+    change_manifest: list[dict] = Field(default_factory=list)
     summary: str = Field("", description="代码变更摘要")
     files_changed: dict = Field({}, description="变更文件统计")
     diff_summary: Optional[str] = Field(None, description="代码 diff 摘要")
@@ -127,7 +131,7 @@ class PipelineStatusResponse(BaseModel):
     created_at: str = Field(..., description="创建时间")
     updated_at: str = Field(..., description="更新时间")
     stages: list[PipelineStageInfo] = Field([], description="所有阶段信息")
-    delivery: Optional[PipelineDeliveryInfo] = Field(None, description="交付物信息（仅成功状态）")
+    delivery: Optional[PipelineDeliveryInfo] = Field(None, description="交付物信息与重试状态")
 
 
 class PipelineListItem(BaseModel):
@@ -137,6 +141,7 @@ class PipelineListItem(BaseModel):
     status: str = Field(..., description="Pipeline 状态")
     current_stage: Optional[str] = Field(None, description="当前阶段")
     created_at: str = Field(..., description="创建时间")
+    updated_at: Optional[str] = None
 
 
 class PipelineListResponse(BaseModel):
@@ -314,21 +319,20 @@ def _extract_coding_summary(output_data: dict) -> dict:
         "reasoning": output_data.get("reasoning"),
     }
 
-    # 提取 multi_agent_output 中的摘要
-    multi_agent_output = output_data.get("multi_agent_output", {})
-    if multi_agent_output:
-        files = multi_agent_output.get("files", [])
-        summary["files_count"] = len(files)
-        summary["file_names"] = [f.get("file_path", "") for f in files[:10]]  # 最多10个文件名
-        summary["summary"] = multi_agent_output.get("summary", "")[:500]  # 限制摘要长度
-
-        # 如果有测试覆盖信息，也包含进来
-        if "coverage_targets" in multi_agent_output:
-            summary["coverage_targets_count"] = len(multi_agent_output["coverage_targets"])
-
-    # 如果有错误信息，保留
-    if "error" in output_data:
-        summary["error"] = output_data["error"]
+    agents = output_data.get("multi_agent_output") or output_data.get("coder_output") or {}
+    files = output_data.get("files") or agents.get("files") or []
+    summary.update(
+        files_count=len(files),
+        file_names=[file["file_path"] for file in files if file.get("file_path")],
+        summary=(agents.get("summary") or output_data.get("summary") or "")[:500],
+        write_receipts=[
+            {key: file.get(key) for key in ("file_path", "old_hash", "new_hash")}
+            for file in files if file.get("file_path") and file.get("new_hash")
+        ],
+    )
+    for key in ("error", "blocked_writes", "protected_layer", "contract_errors", "router_errors"):
+        if key in output_data:
+            summary[key] = output_data[key]
 
     return summary
 
@@ -434,45 +438,21 @@ async def get_pipeline_status(
             "container_status": container_status  # 【新增】容器状态
         }
         
-        # 如果 Pipeline 已完成 (SUCCESS)，添加交付物摘要
-        if pipeline.status.value == "success":
-            # 【修复】从 DELIVERY 阶段获取交付物信息，而不是 CODING 阶段
-            delivery_stage = None
-            for stage in pipeline.stages:
-                if stage.name.value == "DELIVERY":
-                    delivery_stage = stage
-                    break
+        delivery_stage = next((stage for stage in pipeline.stages if stage.name.value == "DELIVERY"), None)
+        if delivery_stage and delivery_stage.output_data:
+            output = delivery_stage.output_data
+            response_data["delivery"] = PipelineDeliveryInfo(
+                git_branch=output.get("git_branch"),
+                commit_hash=output.get("commit_hash"),
+                pr_url=output.get("pr_url"),
+                pr_created=output.get("pr_created", False),
+                retryable=output.get("retryable", False),
+                error_message=output.get("error_message") or output.get("error"),
+                change_manifest=output.get("change_manifest", []),
+                summary=output.get("summary", ""),
+                files_changed=output.get("execution_summary", {}),
+            ).model_dump()
 
-            if delivery_stage and delivery_stage.output_data:
-                output_data = delivery_stage.output_data
-
-                delivery_info = PipelineDeliveryInfo(
-                    git_branch=output_data.get("git_branch"),
-                    commit_hash=output_data.get("commit_hash"),
-                    pr_url=output_data.get("pr_url"),
-                    pr_created=output_data.get("pr_created", False),
-                    summary=output_data.get("summary", ""),
-                    files_changed=output_data.get("execution_summary", {})
-                )
-
-                # 尝试获取 Git diff 摘要
-                try:
-                    from app.service.git_provider import GitProviderService
-                    git_service = GitProviderService()
-
-                    branch_name = output_data.get("git_branch")
-                    if branch_name:
-                        try:
-                            git_service.checkout_branch(branch_name)
-                            diff_summary = git_service.get_diff(cached=True)
-                            delivery_info.diff_summary = diff_summary[:2000] if diff_summary else None
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-                response_data["delivery"] = delivery_info.model_dump()
-        
         return success_response(
             data=response_data,
             request_id=request_id
@@ -516,7 +496,8 @@ async def list_pipelines(
                 description=p.description[:100] + "..." if len(p.description) > 100 else p.description,
                 status=p.status.value,
                 current_stage=p.current_stage.value if p.current_stage else None,
-                created_at=p.created_at.isoformat() if p.created_at else None
+                created_at=p.created_at.isoformat() if p.created_at else None,
+                updated_at=p.updated_at.isoformat() if p.updated_at else None,
             ).model_dump()
             for p in pipelines
         ]
@@ -841,71 +822,61 @@ async def get_pipeline_diff(
         return error_response(error=str(e), request_id=request_id)
 
 
-@router.get(
-    "/pipeline/{pipeline_id}/logs",
-    summary="SSE 实时日志流",
-    description="""
-    实时推送 Pipeline 的 Agent 日志流。
+SSE_HEARTBEAT_SECONDS = 15.0
+SSE_TERMINAL_GRACE_SECONDS = 0.25
 
-    使用 Server-Sent Events (SSE) 协议，前端通过 EventSource 连接。
 
-    消息格式：
-    - 普通日志: `data: {"ts": "09:05:40", "level": "info", "msg": "...", "stage": "REQUIREMENT"}`
-    - 心跳: `: heartbeat`（每 15 秒）
-    - 完成: `event: done\ndata: {}`
-
-    客户端断开时自动清理资源。
-    """,
-    response_description="SSE 事件流"
-)
+@router.get("/pipeline/{pipeline_id}/logs", summary="SSE 实时日志流")
 async def stream_pipeline_logs(
-    request: Request,
-    pipeline_id: int = Path(..., description="Pipeline ID", ge=1),
-    session: AsyncSession = Depends(get_session)
+    pipeline_id: int = Path(..., ge=1),
+    last_event_id: int | None = Query(default=None, ge=0),
+    header_event_id: int | None = Header(default=None, alias="Last-Event-ID", ge=0),
 ):
-    """
-    SSE 实时日志流端点
-    """
+    """Replay retained logs and then stream updates using SSE event IDs."""
+    cursor = header_event_id if header_event_id is not None else last_event_id
+
+    def frame(entry: BufferedLog) -> str:
+        return f"id: {entry.seq}\ndata: {entry.data}\n\n"
+
     async def event_generator():
-        buf = get_or_create_buffer(pipeline_id)
-        heartbeat_count = 0
+        buffer, queue, replay, gap = subscribe(pipeline_id, cursor)
+        try:
+            if gap:
+                yield f"event: replay-gap\ndata: {json.dumps({'first_available': replay[0].seq})}\n\n"
+            for entry in replay:
+                yield frame(entry)
 
-        while True:
-            # 检查客户端是否断开
-            if await request.is_disconnected():
-                break
-
-            try:
-                # 等待日志消息，超时 15 秒
-                msg = await asyncio.wait_for(buf.get(), timeout=15.0)
-                yield f"data: {msg}\n\n"
-            except asyncio.TimeoutError:
-                # 发送心跳保持连接
-                yield ": heartbeat\n\n"
-                heartbeat_count += 1
-
-                # 每 2 个心跳（30 秒）检查一次 pipeline 状态
-                if heartbeat_count % 2 == 0:
-                    try:
+            while True:
+                # Use short-lived database sessions rather than reserving a
+                # connection for the lifetime of each subscriber.
+                terminal = False
+                try:
+                    async with async_session_factory() as session:
                         pipeline = await PipelineService.get_pipeline_status(pipeline_id, session)
-                        if pipeline and pipeline.status.value in ("success", "failed"):
-                            # Pipeline 已完成，发送 done 事件
-                            yield 'event: done\ndata: {}\n\n'
-                            break
-                    except Exception:
-                        pass  # 忽略查询错误，继续循环
+                        terminal = not pipeline or pipeline.status.value in ("success", "failed")
+                except Exception:
+                    warning("Pipeline status unavailable for SSE", pipeline_id=pipeline_id, exc_info=True)
 
-        # 清理 buffer
-        remove_buffer(pipeline_id)
+                while True:
+                    timeout = SSE_TERMINAL_GRACE_SECONDS if terminal else SSE_HEARTBEAT_SECONDS
+                    try:
+                        entry = await asyncio.wait_for(queue.get(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        if terminal:
+                            yield "event: done\ndata: {}\n\n"
+                            return
+                        yield ": heartbeat\n\n"
+                        break
+                    if entry is None:
+                        return
+                    yield frame(entry)
+        finally:
+            unsubscribe(buffer, queue)
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # Nginx 反代需要
-            "Connection": "keep-alive",
-        }
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

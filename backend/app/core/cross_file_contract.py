@@ -232,30 +232,9 @@ def check_cross_file_consistency(
     modified_files: Dict[str, str],
     interface_specs: Optional[List[Dict]] = None
 ) -> Tuple[bool, List[Dict[str, Any]]]:
+    """Return advisory findings for similarly named keys.
+
+    Similar spelling alone establishes no relationship between two APIs.
+    The main test gate enforces declared return fields in contract_checker.
     """
-    便捷的跨文件一致性检查函数
-    
-    Args:
-        modified_files: 修改的文件映射 {file_path: content}
-        interface_specs: 接口契约列表（可选，用于额外校验）
-        
-    Returns:
-        (是否通过, 问题列表)
-    """
-    """
-    【简化】跨文件一致性检查 - 改为纯工具函数，不阻断流程
-    
-    此函数仅用于分析，返回的问题列表不会阻断 Pipeline 执行。
-    真正的契约校验在 CoderAgent 的 P0-3 阶段完成。
-    """
-    logger.debug(f"[CrossFileContract] 跨文件一致性检查: {len(modified_files)} 个文件")
-    checker = CrossFileContractChecker(modified_files)
-    
-    # 查找不一致（仅用于分析，不阻断）
-    inconsistencies = checker.find_inconsistencies()
-    
-    if inconsistencies:
-        logger.debug(f"[CrossFileContract] 发现 {len(inconsistencies)} 个潜在问题（仅警告，不阻断）")
-    
-    # 始终返回通过，不阻断流程
-    return True, inconsistencies
+    return True, CrossFileContractChecker(modified_files).find_inconsistencies()

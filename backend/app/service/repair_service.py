@@ -234,17 +234,12 @@ class RepairService:
                     else:
                         test_paths.append(f"backend/tests/ai_generated/{fp.split('/')[-1]}")
 
-            # 如果没有测试文件，使用默认路径
-            if test_paths:
-                test_path_str = " ".join(test_paths)
-            else:
-                test_path_str = "backend/tests/ai_generated"
-
-            await log("info", f"🧪 运行测试: {test_path_str}")
+            test_paths = test_paths or ["backend/tests/ai_generated"]
+            await log("info", f"🧪 运行测试: {', '.join(test_paths)}")
 
             test_result = await run_pytest_in_sandbox(
                 pipeline_id=pipeline_id,
-                test_path=test_path_str,
+                test_path=test_paths,
                 timeout=120,
             )
 
@@ -325,15 +320,16 @@ class RepairService:
 
         # 调用 RepairerAgentWithTools
         repairer = RepairerAgentWithTools()
-        repair_result = await repairer.execute_with_tools(
-            pipeline_id=pipeline_id,
-            stage_name="REPAIR",
-            fix_order=fix_order,
-            target_files=target_files,
-            file_service=file_service,
-            max_rounds=3,
-            debugger=debugger
-        )
+        with repairer.tool_context(file_service):
+            repair_result = await repairer.execute_with_tools(
+                pipeline_id=pipeline_id,
+                stage_name="REPAIR",
+                fix_order=fix_order,
+                target_files=target_files,
+                file_service=file_service,
+                max_rounds=3,
+                debugger=debugger
+            )
 
         return repair_result
 
@@ -351,7 +347,7 @@ class RepairService:
         from app.agents.tester import tester_agent
         from app.utils.agent_instruction_utils import build_type_error_fix_instruction
 
-        push_log(
+        await push_log(
             pipeline_id,
             "info",
             "🔧 TesterAgent: 修复测试类型错误",
@@ -372,15 +368,17 @@ class RepairService:
 
         fix_result = await tester_agent.generate_tests(**fix_input)
 
-        if fix_result.get("success"):
-            fixed_test_files = fix_result.get("output", {}).get("files", [])
-            for test_file in fixed_test_files:
-                file_path = test_file.get("file_path", "")
-                content = test_file.get("content", "")
-                if file_path and content:
-                    await file_service.write_file(file_path, content)
-            return True
-        return False
+        if not fix_result.get("success"):
+            return False
+
+        from app.utils.file_operation_utils import write_generated_tests
+
+        try:
+            await write_generated_tests(fix_result.get("output", {}).get("test_files", []), file_service)
+        except ValueError as exc:
+            logger.warning("Type repair could not be written: %s", exc)
+            return False
+        return True
 
     async def _read_updated_files(
         self,

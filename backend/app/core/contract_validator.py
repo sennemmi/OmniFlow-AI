@@ -5,6 +5,8 @@
 """
 
 import ast
+
+from app.core.contract_checker import contract_module_path
 import re
 from typing import Dict, List, Any, Optional
 
@@ -131,7 +133,7 @@ class ContractValidator:
                     func_name = node.name
                     # 提取函数签名信息
                     args = []
-                    for arg in node.args.args:
+                    for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
                         arg_name = arg.arg
                         arg_type = ""
                         if arg.annotation:
@@ -142,7 +144,7 @@ class ContractValidator:
                         args.append(f"{arg_name}: {arg_type}" if arg_type else arg_name)
 
                     # 检查是否有 request 参数
-                    has_request_param = any("request" in arg.lower() for arg in args)
+                    has_request_param = any(arg.partition(":")[0] == "request" for arg in args)
 
                     # 检查错误响应是否设置了状态码
                     # 简化检查：查找 JSONResponse 和 status_code 模式
@@ -151,7 +153,7 @@ class ContractValidator:
                     has_json_response = "JSONResponse" in func_content
                     has_status_code = "status_code" in func_content
 
-                    code_signatures[func_name] = {
+                    code_signatures[(contract_module_path(file_path), func_name)] = {
                         "args": args,
                         "has_request_param": has_request_param,
                         "has_error_status_code": has_json_response and has_status_code,
@@ -164,18 +166,19 @@ class ContractValidator:
             module = spec.get("module", "")
             signature = spec.get("signature", "")
 
-            # 跳过类定义
-            if "class " in signature:
+            # Symbol existence (including classes and values) is checked by contract_checker.
+            if not signature.strip().startswith(("def ", "async def ")):
                 continue
 
             # 检查函数是否在代码中存在
-            if symbol_name not in code_signatures:
+            key = (contract_module_path(module), symbol_name)
+            if key not in code_signatures:
                 errors.append(
                     f"[{symbol_name}] 契约中声明的函数在生成的代码中未找到"
                 )
                 continue
 
-            code_sig = code_signatures[symbol_name]
+            code_sig = code_signatures[key]
 
             # 检查 API 端点是否有 request 参数
             if "api/" in module.lower():
@@ -207,6 +210,21 @@ class ContractValidator:
         验证新增的 router 是否在 main.py 中注册了 include_router
         """
         errors = []
+        try:
+            tree = ast.parse(main_py_content)
+        except SyntaxError as exc:
+            return [f"main.py: {exc.msg}"]
+
+        registrations = {
+            ast.unparse(node.args[0]) for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "include_router" and node.args
+        }
+        aliases = {
+            (node.module, alias.name): alias.asname or alias.name
+            for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
 
         for spec in interface_specs:
             symbol = spec.get("symbol_name", "")
@@ -221,7 +239,9 @@ class ContractValidator:
                 continue
 
             # 检查 main.py 里是否有 include_router(symbol_name
-            if f"include_router({symbol}" not in main_py_content:
+            import_module = contract_module_path(module).removesuffix(".py").replace("/", ".")
+            alias = aliases.get((import_module, symbol), symbol)
+            if alias not in registrations and f"{import_module}.{symbol}" not in registrations:
                 errors.append(
                     f"[{symbol}] 在 main.py 中未找到 include_router({symbol}...)，"
                     f"路由未注册，请在 main.py 中添加注册代码"

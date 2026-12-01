@@ -6,6 +6,7 @@
 
 import logging
 import re
+import shlex
 from typing import Any, Dict, List, Optional, Callable
 
 from app.service.sandbox_manager import sandbox_manager
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 async def run_pytest_in_sandbox(
     pipeline_id: int,
-    test_path: str,
+    test_path: str | list[str],
     timeout: int = 120,
     extra_args: str = "-v --tb=short --color=no",
     log_callback: Optional[Callable[[str, str], Any]] = None
@@ -42,14 +43,18 @@ async def run_pytest_in_sandbox(
     log("info", f"🧪 运行 pytest: {test_path}")
 
     try:
+        from app.service.sandbox_workspace import workspace_path
+
+        paths = [test_path] if isinstance(test_path, str) else test_path
+        args = ["python", "-m", "pytest", "-p", "no:cacheprovider", *shlex.split(extra_args),
+                "--", *(workspace_path(path) for path in paths)]
         exec_result = await sandbox_manager.exec(
             pipeline_id,
-            f"cd /workspace && PYTHONPATH=/workspace/backend python -m pytest {test_path} {extra_args} 2>&1",
-            timeout=timeout
+            "cd /workspace && PYTHONPATH=/workspace/backend " + shlex.join(args),
+            timeout=timeout, unprivileged=True,
         )
 
         logs = exec_result.stdout + "\n" + exec_result.stderr
-        success = exec_result.exit_code == 0
 
         # 提取失败的测试 (FAILED)
         failed_tests = re.findall(r'FAILED\s+(\S+)', logs)
@@ -65,6 +70,7 @@ async def run_pytest_in_sandbox(
         collected_match = re.search(r'collected\s+(\d+)\s+item', logs)
         collected_count = int(collected_match.group(1)) if collected_match else 0
 
+        success = exec_result.exit_code == 0 and passed_count > 0 and errors_count == 0
         if success:
             log("info", f"✅ 测试通过 ({passed_count} passed)")
         else:
@@ -146,7 +152,7 @@ async def run_preliminary_test(
     log("info", "🧪 运行预测试（快速验证新测试文件）...")
 
     if not test_files:
-        return {"success": True, "logs": "", "failed_tests": [], "error": None}
+        return {"success": False, "logs": "", "failed_tests": [], "error": "No test files"}
 
     # 构建测试路径
     test_paths = []
@@ -161,13 +167,11 @@ async def run_preliminary_test(
             test_paths.append(clean_path)
 
     if not test_paths:
-        return {"success": True, "logs": "", "failed_tests": [], "error": None}
-
-    test_path_str = " ".join(test_paths)
+        return {"success": False, "logs": "", "failed_tests": [], "error": "No test files"}
 
     return await run_pytest_in_sandbox(
         pipeline_id=pipeline_id,
-        test_path=test_path_str,
+        test_path=test_paths,
         timeout=timeout,
         log_callback=log_callback
     )

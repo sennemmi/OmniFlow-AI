@@ -7,6 +7,7 @@ Linting 工具函数
 
 import asyncio
 import json
+import shlex
 import logging
 from typing import Any, Dict, List, Tuple, Optional, Callable
 import inspect
@@ -79,7 +80,7 @@ async def run_linting_check(
         try:
             result = await sandbox_manager.exec(
                 pipeline_id,
-                f"cd /workspace && ruff check {sandbox_path} --output-format=json 2>&1 || true",
+                f"cd /workspace && ruff check {shlex.quote(sandbox_path)} --output-format=json 2>&1 || true",
                 timeout=30
             )
             
@@ -127,7 +128,7 @@ async def run_linting_check(
                 # 运行 ruff fix
                 fix_result = await sandbox_manager.exec(
                     pipeline_id,
-                    f"cd /workspace && ruff check {sandbox_path} --fix 2>&1 || true",
+                    f"cd /workspace && ruff check {shlex.quote(sandbox_path)} --fix 2>&1 || true",
                     timeout=30
                 )
                 
@@ -149,7 +150,7 @@ async def run_linting_check(
                 
                 result = await sandbox_manager.exec(
                     pipeline_id,
-                    f"cd /workspace && ruff check {sandbox_path} --output-format=json 2>&1 || true",
+                    f"cd /workspace && ruff check {shlex.quote(sandbox_path)} --output-format=json 2>&1 || true",
                     timeout=30
                 )
                 

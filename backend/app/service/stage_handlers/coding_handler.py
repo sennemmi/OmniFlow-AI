@@ -42,13 +42,19 @@ class CodingHandler(StageHandler):
 
         context.previous_output = design_stage.output_data
 
-        # 创建 CODING 阶段
-        coding_stage = await WorkflowService.create_stage(
-            pipeline_id=context.pipeline_id,
-            stage_name=self.stage_name,
-            input_data=design_stage.output_data,
-            session=context.session
+        from app.models.pipeline import StageStatus
+        from app.repositories.pipeline_stage_repository import PipelineStageRepository
+
+        coding_stage = await PipelineStageRepository.get_by_pipeline_and_name(
+            context.pipeline_id, self.stage_name, context.session
         )
+        if coding_stage:
+            coding_stage.status = StageStatus.RUNNING
+            coding_stage.input_data = design_stage.output_data
+        else:
+            coding_stage = await WorkflowService.create_stage(
+                context.pipeline_id, self.stage_name, design_stage.output_data, context.session
+            )
         context.stage_id = coding_stage.id
 
         # 提交事务释放连接
@@ -100,6 +106,7 @@ class CodingHandler(StageHandler):
                 debugger=debugger,
                 enable_linting=True,
                 enable_contract_check=True,
+                error_context=context.error_context or (context.rejection_feedback or {}).get("reason"),
             )
 
             if not result.get("success"):
@@ -133,7 +140,6 @@ class CodingHandler(StageHandler):
 
             # 【新增】契约对齐检查：验证代码是否符合 Designer 的契约
             from app.core.contract_validator import ContractValidator
-            design_output = context.input_data.get("design_output", {})
             interface_specs = design_output.get("interface_specs", [])
 
             if interface_specs and code_files:
@@ -221,34 +227,6 @@ class CodingHandler(StageHandler):
                 success=result.success,
                 session=context.session
             )
-
-        if result.success:
-            # 更新 Pipeline 状态为 PAUSED（等待审批）
-            pipeline = await WorkflowService.get_pipeline_with_stages(
-                context.pipeline_id, context.session
-            )
-            if pipeline:
-                await WorkflowService.set_pipeline_paused(pipeline, context.session)
-
-            fix_history = result.output_data.get("fix_history", [])
-            fix_summary = f"（经历 {len(fix_history)} 轮自动修复）" if fix_history else ""
-
-            await push_log(
-                context.pipeline_id,
-                "info",
-                f"代码生成完成{fix_summary}，等待审批",
-                stage="CODING"
-            )
-        else:
-            # 失败处理
-            pipeline = await WorkflowService.get_pipeline_with_stages(
-                context.pipeline_id, context.session
-            )
-            if pipeline:
-                await WorkflowService.set_pipeline_failed(pipeline, context.session)
-
-            from app.core.sse_log_buffer import remove_buffer
-            remove_buffer(context.pipeline_id)
 
         await context.session.commit()
 

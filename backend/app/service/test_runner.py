@@ -14,6 +14,7 @@
 import asyncio
 import logging
 import os
+import sys
 from typing import Dict, Any, Optional, List
 from pathlib import Path
 
@@ -30,7 +31,8 @@ class TestRunnerService:
         project_path: str,
         timeout: int = 120,  # 放宽超时时间到 120 秒
         test_path: Optional[str] = None,
-        verbose: bool = True
+        verbose: bool = True,
+        ignore_paths: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         异步执行 pytest
@@ -66,98 +68,25 @@ class TestRunnerService:
                 "failed_tests": []
             }
 
-        # 确保目录存在
-        cwd.mkdir(parents=True, exist_ok=True)
-
-        # --- 核心修复 1：严格限制 __init__.py 的生成范围 ---
-        def ensure_init_files(current_dir: Path):
-            # 必须跳过虚拟环境、隐藏目录、前端构建目录等！
-            skip_dirs = {"__pycache__", "venv", ".venv", "env", "node_modules", "dist", "build", ".git", ".idea", ".vscode"}
-            for item in current_dir.iterdir():
-                if item.is_dir() and item.name not in skip_dirs and not item.name.startswith("."):
-                    (item / "__init__.py").touch(exist_ok=True)
-                    ensure_init_files(item)
-
-        # 【修改】智能检测项目结构，找到真正的根目录和 tests/
-        # 情况1: cwd 是项目根目录 (包含 tests/ 和 backend/)
-        # 情况2: cwd 是 backend/ 子目录 (父目录包含 tests/)
-        # 情况3: cwd 只有 tests/ 子目录
-
-        root_tests_path = cwd / "tests"
-        backend_path = cwd / "backend" if (cwd / "backend").exists() else None
-
-        # 检测父目录是否有 tests/ (处理 cwd 是 backend/ 的情况)
-        parent_tests_path = cwd.parent / "tests" if cwd.name == "backend" else None
-        if parent_tests_path and parent_tests_path.exists():
-            # cwd 是 backend/，但测试在父目录的 tests/
-            project_root = cwd.parent
-            root_tests_path = parent_tests_path
+        if cwd.name == "backend":
+            project_root, backend_path = cwd.parent, cwd
         else:
             project_root = cwd
+            backend_path = cwd / "backend" if (cwd / "backend").is_dir() else cwd
 
-        # 确定 backend 路径
-        if backend_path is None and (project_root / "backend").exists():
-            backend_path = project_root / "backend"
-        elif backend_path is None:
-            backend_path = project_root
-
-        # 给 backend/app 和 backend/tests 打补丁
-        if (backend_path / "app").exists():
-            ensure_init_files(backend_path / "app")
-        if (backend_path / "tests").exists():
-            ensure_init_files(backend_path / "tests")
-        # 也给根目录 tests/ 打补丁
-        if root_tests_path.exists():
-            ensure_init_files(root_tests_path)
-
-        # 绝对不要在根目录或者 backend/ 下放 __init__.py
-        for bad_init in [project_root / "__init__.py", backend_path / "__init__.py"]:
-            if bad_init.exists():
-                bad_init.unlink()
-
-        # 确保根目录 tests/ 存在
-        if not root_tests_path.exists():
-            root_tests_path.mkdir(parents=True, exist_ok=True)
-            (root_tests_path / "__init__.py").touch(exist_ok=True)
-
-        # 构造命令 - 使用 python -m pytest 更可靠
-        # -v: 详细模式
-        # --tb=long: 长堆栈打印，获取更详细的错误信息
-        # --color=no: 禁用颜色代码，便于解析
-
-        # 【修改】智能选择测试路径
-        # 优先使用 project_root/tests/ (如果存在且有测试文件)
-        if root_tests_path.exists() and any(root_tests_path.iterdir()):
-            # 使用项目根目录的 tests/
-            run_dir = project_root
-            tests_path = root_tests_path
-        elif (backend_path / "tests").exists():
-            # 回退到 backend/tests/
-            run_dir = backend_path
-            tests_path = backend_path / "tests"
+        if test_path:
+            run_dir = cwd
+            tests_path = cwd / test_path
+        elif (project_root / "tests").is_dir():
+            run_dir, tests_path = project_root, project_root / "tests"
         else:
-            # 最后尝试根目录 tests/
-            run_dir = project_root
-            tests_path = root_tests_path
+            run_dir, tests_path = backend_path, backend_path / "tests"
 
-        cmd = ["python", "-m", "pytest"]
-
+        cmd = [sys.executable, "-m", "pytest"]
         if verbose:
             cmd.append("-v")
-
-        # 核心修改：
-        # --tb=short 减少堆栈长度，防止日志撑爆
-        # -x 遇到第一个错误立即停止，光速暴露问题
-        # --maxfail=1 确保只运行到第一个失败
-        # -m "not integration" 绝对不要跑集成测试
-        cmd.extend(["--tb=short", "--color=no", "-x", "--maxfail=1", "-m", "not integration"])
-
-        # 如果指定了测试路径，添加到命令
-        if test_path:
-            cmd.append(test_path)
-        elif tests_path.exists():
-            # 默认运行 tests 目录下的测试
-            cmd.append(str(tests_path))
+        cmd.extend(["--tb=short", "--color=no", "-m", "not integration", str(tests_path)])
+        cmd.extend(f"--ignore={run_dir / path}" for path in ignore_paths or [])
 
         try:
             # --- 核心修复 2：强化 PYTHONPATH 隔离 ---
@@ -167,7 +96,7 @@ class TestRunnerService:
             # 如果在项目根目录运行测试（使用 workspace/feishutemp/tests），
             # 需要把 backend/ 加入 PYTHONPATH 以便导入 app 模块
             python_path_parts = []
-            if run_dir == project_root and backend_path.exists():
+            if backend_path != run_dir and backend_path.exists():
                 # 在根目录运行，需要添加 backend/ 到路径
                 python_path_parts.append(str(backend_path))
             python_path_parts.append(str(run_dir))
@@ -576,7 +505,7 @@ class TestRunnerService:
             (tests_dir / "__init__.py").touch(exist_ok=True)
 
         # 构造带覆盖率的命令
-        cmd = ["python", "-m", "pytest", "-v", "--tb=long", "--color=no"]
+        cmd = [sys.executable, "-m", "pytest", "-v", "--tb=long", "--color=no"]
 
         # 添加覆盖率参数
         if source_dirs:
@@ -781,7 +710,7 @@ class TestRunnerService:
         """
         try:
             process = await asyncio.create_subprocess_exec(
-                "python", "-m", "pytest", "--version",
+                sys.executable, "-m", "pytest", "--version",
                 cwd=str(project_path),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
@@ -806,7 +735,7 @@ class TestRunnerService:
         """
         try:
             process = await asyncio.create_subprocess_exec(
-                "python", "-c", "import pytest_asyncio",
+                sys.executable, "-c", "import pytest_asyncio",
                 cwd=str(project_path),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE

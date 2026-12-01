@@ -186,7 +186,7 @@ const injector = new OmniFlowInjector();
    */
 function bootstrap(): void {
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => injector.init());
+    document.addEventListener('DOMContentLoaded', () => injector.init(), { once: true });
   } else {
     injector.init();
   }

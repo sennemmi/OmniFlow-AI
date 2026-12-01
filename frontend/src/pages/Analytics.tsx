@@ -1,13 +1,10 @@
 import { useState } from 'react';
 import {
-  TrendingUp,
-  TrendingDown,
   Clock,
   CheckCircle2,
   XCircle,
   GitBranch,
   Filter,
-  Download,
   Activity,
   Target,
   Zap,
@@ -256,7 +253,7 @@ export function Analytics() {
         <div className="divide-y divide-slate-100">
           {pipelines
             .filter(p => p.status === 'success' || p.status === 'failed')
-            .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())
+            .sort((a, b) => new Date(b.updated_at ?? b.created_at).getTime() - new Date(a.updated_at ?? a.created_at).getTime())
             .slice(0, 5)
             .map((pipeline) => (
               <div key={pipeline.id} className="flex items-center justify-between p-4 hover:bg-slate-50 transition-colors">
@@ -272,7 +269,7 @@ export function Analytics() {
                   </div>
                   <div>
                     <p className="font-medium text-slate-900">{pipeline.description}</p>
-                    <p className="text-sm text-slate-500">#{pipeline.id} · {new Date(pipeline.updated_at).toLocaleString('zh-CN')}</p>
+                    <p className="text-sm text-slate-500">#{pipeline.id} · {new Date(pipeline.updated_at ?? pipeline.created_at).toLocaleString('zh-CN')}</p>
                   </div>
                 </div>
                 <span className={`px-2.5 py-1 rounded-full text-xs font-medium ${

@@ -16,17 +16,83 @@ import traceback
 import psutil
 from datetime import datetime
 from typing import Dict, Optional, Tuple, Any, List
-from dataclasses import dataclass, asdict
+from collections import deque
+from dataclasses import dataclass, field
 
-# Global buffer dictionary, key = pipeline_id
-_log_buffers: Dict[int, asyncio.Queue] = {}
+import structlog
 
-# Record buffer creation time for TTL cleanup
-_buffer_creation_time: Dict[int, float] = {}
+MAX_BUFFER_SIZE = 500
+BUFFER_TTL_SECONDS = 3600
 
-# Configuration constants
-MAX_BUFFER_SIZE = 500  # Maximum queue capacity (increased from 200)
-BUFFER_TTL_SECONDS = 3600  # 1 hour TTL to prevent memory leaks
+logger = structlog.get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class BufferedLog:
+    seq: int
+    data: str
+
+
+@dataclass
+class PipelineLogBuffer:
+    next_seq: int
+    history: deque[BufferedLog] = field(default_factory=lambda: deque(maxlen=MAX_BUFFER_SIZE))
+    subscribers: set[asyncio.Queue] = field(default_factory=set)
+    created_at: float = field(default_factory=time.time)
+    last_activity: float = field(default_factory=time.monotonic)
+
+
+_log_buffers: dict[int, PipelineLogBuffer] = {}
+# Keep new buffers ahead of previously issued IDs even after TTL eviction.
+_latest_seq = time.time_ns() // 1_000
+
+
+def _get_buffer(pipeline_id: int) -> PipelineLogBuffer:
+    _cleanup_expired_buffers()
+    if pipeline_id not in _log_buffers:
+        _log_buffers[pipeline_id] = PipelineLogBuffer(next_seq=_latest_seq + 1)
+    return _log_buffers[pipeline_id]
+
+
+def subscribe(pipeline_id: int, last_event_id: int | None):
+    """Register a live queue and snapshot replay without yielding the event loop."""
+    buffer = _get_buffer(pipeline_id)
+    queue: asyncio.Queue[BufferedLog | None] = asyncio.Queue(maxsize=MAX_BUFFER_SIZE)
+    buffer.subscribers.add(queue)
+    replay = tuple(entry for entry in buffer.history if last_event_id is None or entry.seq > last_event_id)
+    gap = (
+        last_event_id is not None
+        and bool(buffer.history)
+        and last_event_id < buffer.history[0].seq - 1
+    )
+    return buffer, queue, replay, gap
+
+
+def unsubscribe(buffer: PipelineLogBuffer, queue: asyncio.Queue) -> None:
+    buffer.subscribers.discard(queue)
+    buffer.last_activity = time.monotonic()
+
+
+def _disconnect(queue: asyncio.Queue) -> None:
+    while not queue.empty():
+        queue.get_nowait()
+    queue.put_nowait(None)
+
+
+def remove_buffer(pipeline_id: int) -> None:
+    """Discard history when the pipeline itself is deleted."""
+    buffer = _log_buffers.pop(pipeline_id, None)
+    if buffer:
+        for queue in buffer.subscribers:
+            _disconnect(queue)
+        buffer.subscribers.clear()
+
+
+def _cleanup_expired_buffers() -> None:
+    cutoff = time.monotonic() - BUFFER_TTL_SECONDS
+    for pid, buffer in list(_log_buffers.items()):
+        if not buffer.subscribers and buffer.last_activity < cutoff:
+            remove_buffer(pid)
 
 
 @dataclass
@@ -52,66 +118,37 @@ class LogEntry:
         return result
 
 
-def get_or_create_buffer(pipeline_id: int) -> asyncio.Queue:
-    """Get or create pipeline log buffer"""
-    _cleanup_expired_buffers()
-    
-    if pipeline_id not in _log_buffers:
-        _log_buffers[pipeline_id] = asyncio.Queue(maxsize=MAX_BUFFER_SIZE)
-        _buffer_creation_time[pipeline_id] = time.time()
-    return _log_buffers[pipeline_id]
-
-
-def remove_buffer(pipeline_id: int) -> None:
-    """Remove pipeline log buffer"""
-    _log_buffers.pop(pipeline_id, None)
-    _buffer_creation_time.pop(pipeline_id, None)
-
-
-def _cleanup_expired_buffers():
-    """Clean up expired buffers to prevent memory leaks"""
-    current_time = time.time()
-    expired_ids = [
-        pid for pid, created_at in _buffer_creation_time.items()
-        if current_time - created_at > BUFFER_TTL_SECONDS
-    ]
-    for pid in expired_ids:
-        _log_buffers.pop(pid, None)
-        _buffer_creation_time.pop(pid, None)
-        print(f"[SSE Log Buffer] Cleaned expired buffer: pipeline_id={pid}")
-
-
 async def push_log(pipeline_id: int, level: str, msg: str, stage: str = "", **extra) -> None:
-    """
-    Push real-time log to buffer, called in Agent code
-    
-    Protection mechanisms:
-    1. Auto-create buffer if not exists
-    2. Drop oldest data if buffer is full
-    3. Auto-cleanup if buffer expired
-    """
-    buf = get_or_create_buffer(pipeline_id)
+    """Append once and deliver to each subscriber without blocking the producer."""
+    global _latest_seq
+    buffer = _get_buffer(pipeline_id)
     entry = LogEntry(
         ts=datetime.now().strftime("%H:%M:%S"),
         level=level,
         msg=msg,
         stage=stage,
         source=extra.pop("source", "backend"),
-        extra=extra if extra else None
+        extra=extra or None,
     )
-
+    seq = buffer.next_seq
     try:
-        if buf.full():
-            try:
-                buf.get_nowait()  # Drop oldest data
-            except asyncio.QueueEmpty:
-                pass
+        payload = json.dumps({**entry.to_dict(), "seq": seq}, ensure_ascii=False)
+    except (TypeError, ValueError):
+        logger.exception("sse_log_serialization_failed", pipeline_id=pipeline_id)
+        return
 
-        buf.put_nowait(json.dumps(entry.to_dict(), ensure_ascii=False))
-    except asyncio.QueueFull:
-        pass  # Drop if full, don't block Agent
-    except Exception as e:
-        print(f"[SSE Log Buffer] push_log error: {e}")
+    log = BufferedLog(seq, payload)
+    buffer.next_seq += 1
+    _latest_seq = max(_latest_seq, seq)
+    buffer.last_activity = time.monotonic()
+    buffer.history.append(log)
+    for queue in tuple(buffer.subscribers):
+        if queue.full():
+            # A slow consumer must reconnect using its last processed ID.
+            unsubscribe(buffer, queue)
+            _disconnect(queue)
+        else:
+            queue.put_nowait(log)
 
 
 async def push_thought(pipeline_id: int, agent_name: str, content: str) -> None:
@@ -309,25 +346,21 @@ async def push_llm_call(pipeline_id: int, agent_name: str, prompt_length: int, r
 
 
 def get_buffer_stats(pipeline_id: int) -> Optional[Dict]:
-    """Get buffer statistics (for debugging)"""
-    if pipeline_id not in _log_buffers:
+    """Get buffer statistics (for debugging)."""
+    _cleanup_expired_buffers()
+    buffer = _log_buffers.get(pipeline_id)
+    if buffer is None:
         return None
-    
-    buf = _log_buffers[pipeline_id]
-    created_at = _buffer_creation_time.get(pipeline_id, 0)
-    
     return {
         "pipeline_id": pipeline_id,
-        "size": buf.qsize(),
-        "maxsize": buf.maxsize,
-        "created_at": datetime.fromtimestamp(created_at).isoformat() if created_at else None,
+        "size": len(buffer.history),
+        "maxsize": MAX_BUFFER_SIZE,
+        "subscribers": len(buffer.subscribers),
+        "created_at": datetime.fromtimestamp(buffer.created_at).isoformat(),
         "ttl_seconds": BUFFER_TTL_SECONDS,
     }
 
 
 def get_all_buffer_stats() -> Dict[int, Dict]:
-    """Get all buffer statistics"""
-    return {
-        pid: get_buffer_stats(pid)
-        for pid in _log_buffers.keys()
-    }
+    _cleanup_expired_buffers()
+    return {pid: get_buffer_stats(pid) for pid in tuple(_log_buffers)}

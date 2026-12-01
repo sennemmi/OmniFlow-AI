@@ -80,6 +80,7 @@ class TestingHandler(StageHandler):
             design_output=design_output,
             code_output=None,          # 不传 Coder 数据，完全凭契约生成
             pipeline_id=pipeline_id,
+            **({"error_context": context.error_context} if context.error_context else {}),
         )
 
         if not test_result.get("success"):
@@ -87,13 +88,24 @@ class TestingHandler(StageHandler):
                 message=f"测试生成失败: {test_result.get('error', '')}"
             )
 
-        test_files = test_result["output"].get("test_files", [])
-        # 写入沙箱
-        for tf in test_files:
-            file_path = tf.get("file_path", "")
-            content = tf.get("content", "")
-            if file_path and content:
-                await file_service.write_file(file_path, content)
+        from app.utils.file_operation_utils import ProtectedTestWriteError, write_generated_tests
+        from app.service.sandbox_manager import sandbox_manager
+
+        try:
+            test_files = await write_generated_tests(
+                test_result["output"].get("test_files", []), file_service
+            )
+        except ProtectedTestWriteError as exc:
+            sandbox = sandbox_manager.get_info(pipeline_id)
+            if sandbox:
+                sandbox.write_violations.add(exc.path)
+            return StageResult.failure_result(
+                message=str(exc), output_data={"error": str(exc), "blocked_writes": [exc.path]}
+            )
+        except ValueError as exc:
+            return StageResult.failure_result(
+                message=f"测试文件写入失败: {exc}", output_data={"error": str(exc)}
+            )
 
         # 【修复】传递执行指标到 StageResult
         metrics = {
@@ -109,6 +121,10 @@ class TestingHandler(StageHandler):
                     "test_generated": True,
                     "test_run_success": False,  # 稍后运行
                     "test_files": test_files,
+                    "write_receipts": [
+                        {key: file[key] for key in ("file_path", "old_hash", "new_hash")}
+                        for file in test_files
+                    ],
                 }
             },
             metrics=metrics,
@@ -124,11 +140,10 @@ class TestingHandler(StageHandler):
         testing_stage = query_result.scalar_one_or_none()
 
         if testing_stage:
-            testing_data = result.output_data.get("testing_result", {})
             await WorkflowService.complete_stage(
                 stage=testing_stage,
                 output_data=result.output_data,
-                success=testing_data.get("success", True),
+                success=result.success,
                 session=context.session,
                 metrics=result.metrics
             )

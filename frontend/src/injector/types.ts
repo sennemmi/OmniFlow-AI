@@ -97,13 +97,17 @@ export interface PipelineResponse {
   error?: string;
 }
 
-export interface FileContentResponse {
+export interface FileContentResponse<T = { content: string; path: string; content_hash: string }> {
   success: boolean;
-  data?: {
-    content: string;
-    path: string;
-  };
+  data?: T;
   error?: string;
+}
+
+export interface PreviewFile {
+  filePath: string;
+  originalContent: string;
+  originalHash: string;
+  previewHash: string;
 }
 
 export interface ModifyResponse {
@@ -144,14 +148,7 @@ export interface BatchModifyResponse {
 // ============================================
 export interface PreviewState {
   isPreviewing: boolean;
-  filePath: string | null;
-  originalContent: string | null;
-  modifiedContent: string | null;
-  previewBanner: HTMLElement | null;
-  escHandler: ((e: KeyboardEvent) => void) | null;
-  isBatch: boolean;
-  successCount: number;
-  failedCount: number;
+  files: readonly PreviewFile[];
 }
 
 // ============================================
@@ -174,8 +171,8 @@ export interface OmniEvents {
   'action:modify:submit': { elementInfo: ElementInfo; feedback: string };
   'action:area-modify:submit': { elements: HTMLElement[]; feedback: string };
   'action:preview:start': { elementInfo: ElementInfo; feedback: string };
-  'action:preview:confirm': { filePath: string };
-  'action:preview:cancel': { filePath: string; originalContent: string };
+  'action:preview:confirm': { filePaths: string[] };
+  'action:preview:cancel': { discarded: boolean };
 
   // Pipeline 事件
   'pipeline:created': { pipelineId: string };
@@ -193,7 +190,7 @@ export interface OmniEvents {
   'ui:panel:show': { elements: HTMLElement[] };
   'ui:panel:close': void;
   'ui:notification:show': { prUrl: string; prNumber?: number; branch?: string; filePath?: string };
-  'ui:preview-controls:show': { filePath: string; originalContent: string; isBatch?: boolean; successCount?: number; failedCount?: number };
+  'ui:preview-controls:show': { files: PreviewFile[]; failedCount?: number };
   'ui:preview-controls:hide': void;
 
   // 系统事件

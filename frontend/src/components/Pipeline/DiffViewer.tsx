@@ -25,14 +25,13 @@ export function DiffViewer({
 }: DiffViewerProps) {
   const [isExpanded, setIsExpanded] = useState(true);
   const [viewMode, setViewMode] = useState<'split' | 'unified'>(splitView ? 'split' : 'unified');
-  const [theme, setTheme] = useState<'vs' | 'vs-dark'>('vs');
+  const [theme, setTheme] = useState<'vs' | 'vs-dark'>(() => window.matchMedia('(prefers-color-scheme: dark)').matches ? 'vs-dark' : 'vs');
   const [copied, setCopied] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
   // 检测系统主题
   useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    setTheme(mediaQuery.matches ? 'vs-dark' : 'vs');
 
     const handleChange = (e: MediaQueryListEvent) => {
       setTheme(e.matches ? 'vs-dark' : 'vs');

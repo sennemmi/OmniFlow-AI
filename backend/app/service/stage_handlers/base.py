@@ -94,14 +94,9 @@ class StageHandler(ABC):
     def __init__(self):
         """Initialize handler with global AgentDebugger instance and logger"""
         self.debugger = get_agent_debugger()
-        self._logger: Optional[PipelineLogger] = None
-        self._start_time: Optional[float] = None
-    
+
     def _get_logger(self, pipeline_id: int) -> PipelineLogger:
-        """Get or create PipelineLogger instance"""
-        if self._logger is None or self._logger.pipeline_id != pipeline_id:
-            self._logger = PipelineLogger(pipeline_id, self.stage_name.value)
-        return self._logger
+        return PipelineLogger(pipeline_id, self.stage_name.value)
 
     def _save_agent_log(
         self,
@@ -298,8 +293,7 @@ class StageHandler(ABC):
         Returns:
             StageResult: Execution result
         """
-        logger = self._get_logger(context.pipeline_id)
-        self._start_time = time.perf_counter()
+        start_time = time.perf_counter()
         
         try:
             # 1. Preparation phase - with logging
@@ -313,7 +307,7 @@ class StageHandler(ABC):
             await self.complete(context, result)
             
             # Log stage completion
-            duration_ms = int((time.perf_counter() - self._start_time) * 1000)
+            duration_ms = int((time.perf_counter() - start_time) * 1000)
             await push_stage_complete(
                 context.pipeline_id, 
                 self.stage_name.value, 
@@ -326,7 +320,7 @@ class StageHandler(ABC):
             
         except Exception as e:
             # Error handling with detailed logging
-            duration_ms = int((time.perf_counter() - self._start_time) * 1000) if self._start_time else 0
+            duration_ms = int((time.perf_counter() - start_time) * 1000)
             
             # Log detailed error
             await push_error_details(context.pipeline_id, e, context=f"Stage {self.stage_name.value}")

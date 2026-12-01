@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo, useEffect } from 'react';
+import { useState, useRef, useMemo, useEffect, useEffectEvent } from 'react';
 import { X, CheckCircle2, XCircle, FileText, User, Clock, AlertCircle, Loader2, BarChart3, Download, ShieldCheck } from 'lucide-react';
 import { useQueryClient, useQuery } from '@tanstack/react-query';
 import { usePipelineStore } from '@stores/pipelineStore';
@@ -12,11 +12,14 @@ import { TestCaseEditor } from './TestCaseEditor';
 import { RequirementPanel } from './RequirementPanel';
 import { DesignPanel } from './DesignPanel';
 import { CodingPanel } from './CodingPanel';
+import { QualityGateDetails } from './QualityGateDetails';
+import { UserDecisionPanel } from './UserDecisionPanel';
+import { canDeliver, getProtectedLayer, getRetryableDelivery, getTestingResult } from '@utils/pipelineQuality';
 import { TestingPanel } from './TestingPanel';
 import { DeliveryPanel } from './DeliveryPanel';
 import { ReviewReportPanel } from './ReviewReportPanel';
 import { exportPipelineReport } from '@utils/pipelineReport';
-import type { Pipeline, PipelineStage, ReviewReport } from '@types';
+import type { Pipeline, PipelineStage, ReviewReport, PipelineDiff, CodeReviewResponse } from '@types';
 
 // 审批请求超时时间（毫秒）
 const APPROVE_TIMEOUT = 10000; // 10秒
@@ -26,8 +29,19 @@ const APPROVE_TIMEOUT = 10000; // 10秒
 // 【新流程】支持分别审批 CODER 和 TESTER
 // ============================================
 
-export function ApproveDrawer() {
-  const { selectedStage, isApproveDrawerOpen, closeApproveDrawer, selectedPipeline: storedPipeline, selectedNodeSource } = usePipelineStore();
+interface ApproveDrawerProps {
+  onRetryDelivery?: () => void;
+  isRetryingDelivery?: boolean;
+}
+
+export function ApproveDrawer(props: ApproveDrawerProps) {
+  const { selectedStage, isApproveDrawerOpen, selectedPipeline, selectedNodeSource } = usePipelineStore();
+  if (!isApproveDrawerOpen || !selectedStage) return null;
+  return <ApprovalContent key={[selectedPipeline?.id, selectedStage.id, selectedNodeSource].join(':')} {...props} />;
+}
+
+function ApprovalContent({ onRetryDelivery, isRetryingDelivery }: ApproveDrawerProps) {
+  const { selectedStage, closeApproveDrawer, selectedPipeline: storedPipeline, selectedNodeSource } = usePipelineStore();
   const { addToast } = useUIStore();
   const queryClient = useQueryClient();
   const [feedback, setFeedback] = useState('');
@@ -37,7 +51,7 @@ export function ApproveDrawer() {
   const [selectedTestFileIndex, setSelectedTestFileIndex] = useState(0);
   const [showTimeoutWarning, setShowTimeoutWarning] = useState(false);
   const [showMetrics, setShowMetrics] = useState(true);
-  const [activeTab, setActiveTab] = useState<'coder' | 'tester' | 'review'>('coder');
+  const [activeTab, setActiveTab] = useState<'coder' | 'tester' | 'review'>(selectedNodeSource === 'TESTER' ? 'tester' : 'coder');
   const [coderDecision, setCoderDecision] = useState<'accept' | 'reject' | null>(null);
   const [testerDecision, setTesterDecision] = useState<'accept' | 'reject' | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -46,8 +60,8 @@ export function ApproveDrawer() {
   const pipelineId = storedPipeline?.id;
   const { data: livePipeline } = useQuery<Pipeline>({
     queryKey: ['pipeline', pipelineId],
-    queryFn: ({ signal }) => apiGet<Pipeline>(`/pipeline/${pipelineId}/status`, { signal }),
-    enabled: !!pipelineId && isApproveDrawerOpen,
+    queryFn: ({ signal }) => apiGet<Pipeline>(`/pipeline/${pipelineId}/status`, undefined, signal),
+    enabled: !!pipelineId,
     refetchInterval: 2000,
     staleTime: 0,
   });
@@ -57,7 +71,7 @@ export function ApproveDrawer() {
 
   // 【修复】简化：直接使用 selectedStage，不再做复杂映射
   // 后端返回的 stages 数据已经是完整的，selectedStage 包含正确的 output_data
-  const liveSelectedStage = selectedStage;
+  const liveSelectedStage = selectedPipeline?.stages.find(stage => stage.id === selectedStage?.id) ?? selectedStage;
 
   // 获取 CODING 阶段数据（用于 CODE_REVIEW 阶段显示代码）
   const codingStage = useMemo(() => {
@@ -80,11 +94,13 @@ export function ApproveDrawer() {
   const isCodeReviewStage = selectedPipeline?.current_stage === 'CODE_REVIEW';
   // 【修复】只有当点击 CODER 或 TESTER 节点时才显示统一审批 UI
   const isCoderOrTesterNode = selectedStage?.name === 'CODING' || selectedStage?.name === 'CODE_REVIEW' || selectedStage?.name === 'UNIT_TESTING';
-  const showUnifiedApproval = isCodeReviewStage && isCoderOrTesterNode;
+  const deliveryRetry = getRetryableDelivery(selectedPipeline);
+  const reviewPaused = isCodeReviewStage && selectedPipeline?.status === 'paused' && !deliveryRetry;
+  const showUnifiedApproval = reviewPaused && isCoderOrTesterNode;
 
   // 使用 diff 接口获取完整代码数据（解决 API 截断问题）
-  const { data: diffData } = useQuery({
-    queryKey: ['pipeline-diff', selectedPipeline?.id],
+  const { data: diffData } = useQuery<PipelineDiff>({
+    queryKey: ['pipeline-diff', selectedPipeline?.id, selectedPipeline?.updated_at],
     queryFn: () => apiGet(`/pipeline/${selectedPipeline?.id}/diff`),
     enabled: !!selectedPipeline?.id && (selectedStage?.name === 'CODE_REVIEW' || selectedStage?.name === 'CODING'),
   });
@@ -97,66 +113,42 @@ export function ApproveDrawer() {
     }
 
     // 修复：axios 拦截器已经去掉了外层包装，直接读取 files 即可
-    const diffPayload = diffData as any;
-    const files = diffPayload?.files || diffPayload?.data?.files;
+    const files = diffData?.files;
 
     if (files && Array.isArray(files)) {
-      return files.map((f: any) => ({
+      return files.map((f) => ({
         fileName: f.file_path,
         newCode: f.content ?? '',
         oldCode: f.original_content ?? '',
-        isNew: !f.original_content,
+        isNew: f.change_type === 'add' || f.original_content == null,
         changeType: f.change_type || 'modify',
       }));
     }
 
     // 否则使用原来的逻辑（从 stage 数据中提取）
     return extractAllCodeChanges(
-      codingStage?.output_data as Record<string, unknown> | undefined,
-      codingStage?.input_data as Record<string, unknown> | undefined
+      codingStage?.output_data ?? undefined,
+      codingStage?.input_data ?? undefined
     );
   }, [diffData, codingStage, selectedStage?.name]);
 
-  // 提取测试代码变更
+  const testingResult = getTestingResult(testingStage?.output_data);
+  const protectedLayer = getProtectedLayer(testingResult);
+  const qualityPassed = canDeliver(testingResult);
   const testCodeChanges = useMemo(() => {
-    const testingOutput = testingStage?.output_data as Record<string, unknown> | undefined;
-    if (!testingOutput) return [];
-
-    const testFiles = testingOutput.test_files as Array<{file_path: string; content: string}> | undefined;
-    if (testFiles && Array.isArray(testFiles)) {
-      return testFiles.map((f) => ({
-        fileName: f.file_path,
-        newCode: f.content ?? '',
-        oldCode: '',
-        isNew: true,
-        changeType: 'add' as const,
+    const output = testingStage?.output_data;
+    if (!output) return [];
+    const files = getTestingResult(output)?.test_files ?? output.test_files;
+    if (files) {
+      return files.map(file => ({
+        fileName: file.file_path,
+        newCode: file.content,
+        oldCode: file.original_content ?? '',
+        isNew: file.old_hash === null || file.change_type === 'add',
+        changeType: file.change_type ?? 'add',
       }));
     }
-
-    return extractTestCodeChanges(
-      testingOutput,
-      testingStage?.input_data as Record<string, unknown> | undefined
-    );
-  }, [testingStage]);
-
-  // 获取测试结果摘要
-  const testingResult = useMemo(() => {
-    const output = testingStage?.output_data as Record<string, unknown> | undefined;
-    if (!output) return null;
-
-    const result = output.testing_result as Record<string, unknown> | undefined;
-    return {
-      testGenerated: result?.test_generated ?? false,
-      testRunSuccess: result?.test_run_success ?? false,
-      overallSuccess: result?.overall_success as boolean | undefined,
-      testError: result?.test_error as string | undefined,
-      retryCount: (result?.retry_count as number) ?? 0,
-      contractCheck: result?.contract_check as {
-        passed: boolean;
-        missing_symbols: string[];
-        total_symbols: number;
-      } | undefined,
-    };
+    return extractTestCodeChanges(output, testingStage?.input_data ?? undefined);
   }, [testingStage]);
 
   // 【新增】获取 AI 审查报告
@@ -173,242 +165,50 @@ export function ApproveDrawer() {
   const currentTestChange = testCodeChanges[selectedTestFileIndex];
 
   // 提取技术设计文档
-  // 【新流程】处理统一审批
-  const handleUnifiedApprove = async () => {
+  async function handleUnifiedApprove() {
+    if (!selectedPipeline || !selectedStage || !reviewPaused || isSubmitting) return;
     if (!coderDecision || !testerDecision) {
       addToast({ type: 'warning', message: '请分别选择对 CODER 和 TESTER 的审批决定' });
       return;
     }
-
-    if ((coderDecision === 'reject' || testerDecision === 'reject') && !feedback.trim()) {
+    const approveCoding = coderDecision === 'accept';
+    const approveTesting = testerDecision === 'accept';
+    if (approveCoding && approveTesting && !qualityPassed) {
+      addToast({ type: 'warning', message: '质量门禁通过并生成验证清单后才能交付' });
+      return;
+    }
+    if ((!approveCoding || !approveTesting) && !feedback.trim()) {
       addToast({ type: 'warning', message: '拒绝时必须填写反馈理由' });
       return;
     }
 
     setIsSubmitting(true);
     setShowTimeoutWarning(false);
-
-    // 设置超时提示定时器
-    timeoutRef.current = setTimeout(() => {
-      setShowTimeoutWarning(true);
-    }, APPROVE_TIMEOUT);
-
+    timeoutRef.current = setTimeout(() => setShowTimeoutWarning(true), APPROVE_TIMEOUT);
     try {
-      if (!selectedPipeline) {
-        throw new Error('未选择流水线');
-      }
-
-      const approveCoding = coderDecision === 'accept';
-      const approveTesting = testerDecision === 'accept';
-
-      // 调用新的统一审批 API
-      const response = await apiPost<any>(`/pipeline/${selectedPipeline.id}/approve-code-review`, {
-        approve_coding: approveCoding,
-        approve_testing: approveTesting,
-        feedback: feedback
+      const response = await apiPost<CodeReviewResponse>('/pipeline/' + selectedPipeline.id + '/approve-code-review', {
+        approve_coding: approveCoding, approve_testing: approveTesting, feedback: feedback.trim(),
       });
-
-      // 清除超时定时器
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-        timeoutRef.current = null;
-      }
-
-      // 发送通知
-      if (response.async || response.data?.async) {
-        addToast({ type: 'info', message: '任务已在后台启动' });
-      } else {
-        addToast({ type: 'success', message: '审批成功' });
-      }
-
-      // 触发全局事件
-      document.dispatchEvent(new CustomEvent('pipeline:approve', {
-        detail: { stageId: selectedStage.id }
-      }));
-
-      // 刷新数据
-      queryClient.invalidateQueries({ queryKey: ['pipeline', selectedPipeline.id] });
-      queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-
-      // 延迟关闭抽屉
-      setTimeout(() => {
-        closeApproveDrawer();
-        setShowConfirm(false);
-        setFeedback('');
-        setCoderDecision(null);
-        setTesterDecision(null);
-        setSelectedFileIndex(0);
-        setSelectedTestFileIndex(0);
-      }, 300);
-
+      const messages: Record<CodeReviewResponse['action'], string> = {
+        retry_both: 'CODER 和 TESTER 已提交并行重试，完成后将重新执行质量门禁',
+        retry_coding: 'CODER 已提交重试',
+        retry_testing: 'TESTER 已提交重试',
+        proceed_to_delivery: '交付已完成',
+      };
+      addToast({ type: response.async ? 'info' : 'success', message: messages[response.action] });
+      document.dispatchEvent(new CustomEvent('pipeline:approve', { detail: { stageId: selectedStage?.id } }));
+      closeApproveDrawer();
     } catch (error) {
-      if (timeoutRef.current) clearTimeout(timeoutRef.current);
-      addToast({ type: 'error', message: `审批失败: ${error instanceof Error ? error.message : '请重试'}` });
+      addToast({ type: 'error', message: error instanceof Error ? error.message : '审批失败' });
     } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  // 【新增】仅批准代码（CODER）
-  const handleApproveCoderOnly = async () => {
-    if (!coderDecision) {
-      addToast({ type: 'warning', message: '请先选择对 CODER 的审批决定' });
-      return;
-    }
-
-    if (coderDecision === 'reject' && !feedback.trim()) {
-      addToast({ type: 'warning', message: '拒绝时必须填写反馈理由' });
-      return;
-    }
-
-    setIsSubmitting(true);
-    setShowTimeoutWarning(false);
-
-    timeoutRef.current = setTimeout(() => {
-      setShowTimeoutWarning(true);
-    }, APPROVE_TIMEOUT);
-
-    try {
-      if (!selectedPipeline) {
-        throw new Error('未选择流水线');
-      }
-
-      const approveCoding = coderDecision === 'accept';
-
-      // 调用统一审批 API，但只批准代码，测试保持原状态
-      const response = await apiPost<any>(`/pipeline/${selectedPipeline.id}/approve-code-review`, {
-        approve_coding: approveCoding,
-        approve_testing: testerDecision === 'accept', // 保持已有决定，如果没有则根据当前状态
-        feedback: feedback,
-        partial_approval: true // 标记为部分审批
-      });
-
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-        timeoutRef.current = null;
-      }
-
-      if (response.async || response.data?.async) {
-        addToast({ type: 'info', message: '代码审批已提交' });
-      } else {
-        addToast({ type: 'success', message: approveCoding ? '代码已批准' : '代码已拒绝' });
-      }
-
-      document.dispatchEvent(new CustomEvent('pipeline:approve', {
-        detail: { stageId: selectedStage?.id, type: 'coder-only' }
-      }));
-
-      queryClient.invalidateQueries({ queryKey: ['pipeline', selectedPipeline.id] });
-      queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-
-      // 如果拒绝了代码，关闭抽屉；如果批准了，保持打开可以继续审批测试
-      if (coderDecision === 'reject') {
-        setTimeout(() => {
-          closeApproveDrawer();
-          resetState();
-        }, 300);
-      } else {
-        // 批准了代码，切换到 tester tab 继续审批
-        setActiveTab('tester');
-        addToast({ type: 'info', message: '代码已批准，请继续审批测试' });
-      }
-
-    } catch (error) {
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
-      addToast({ type: 'error', message: `审批失败: ${error instanceof Error ? error.message : '请重试'}` });
-    } finally {
+      timeoutRef.current = null;
       setIsSubmitting(false);
+      setShowTimeoutWarning(false);
+      await queryClient.invalidateQueries({ queryKey: ['pipeline', selectedPipeline.id] });
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
     }
-  };
-
-  // 【新增】仅批准测试（TESTER）
-  const handleApproveTesterOnly = async () => {
-    if (!testerDecision) {
-      addToast({ type: 'warning', message: '请先选择对 TESTER 的审批决定' });
-      return;
-    }
-
-    if (testerDecision === 'reject' && !feedback.trim()) {
-      addToast({ type: 'warning', message: '拒绝时必须填写反馈理由' });
-      return;
-    }
-
-    setIsSubmitting(true);
-    setShowTimeoutWarning(false);
-
-    timeoutRef.current = setTimeout(() => {
-      setShowTimeoutWarning(true);
-    }, APPROVE_TIMEOUT);
-
-    try {
-      if (!selectedPipeline) {
-        throw new Error('未选择流水线');
-      }
-
-      const approveTesting = testerDecision === 'accept';
-
-      // 调用统一审批 API，但只批准测试
-      const response = await apiPost<any>(`/pipeline/${selectedPipeline.id}/approve-code-review`, {
-        approve_coding: coderDecision === 'accept', // 保持已有决定
-        approve_testing: approveTesting,
-        feedback: feedback,
-        partial_approval: true // 标记为部分审批
-      });
-
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-        timeoutRef.current = null;
-      }
-
-      if (response.async || response.data?.async) {
-        addToast({ type: 'info', message: '测试审批已提交' });
-      } else {
-        addToast({ type: 'success', message: approveTesting ? '测试已批准' : '测试已拒绝' });
-      }
-
-      document.dispatchEvent(new CustomEvent('pipeline:approve', {
-        detail: { stageId: selectedStage?.id, type: 'tester-only' }
-      }));
-
-      queryClient.invalidateQueries({ queryKey: ['pipeline', selectedPipeline.id] });
-      queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-
-      // 如果拒绝了测试，关闭抽屉；如果批准了，切换到 coder tab 继续审批（如果还没审批）
-      if (testerDecision === 'reject') {
-        setTimeout(() => {
-          closeApproveDrawer();
-          resetState();
-        }, 300);
-      } else if (!coderDecision) {
-        // 批准了测试但代码还没审批，切换到 coder tab
-        setActiveTab('coder');
-        addToast({ type: 'info', message: '测试已批准，请继续审批代码' });
-      } else {
-        // 都审批了，关闭抽屉
-        setTimeout(() => {
-          closeApproveDrawer();
-          resetState();
-        }, 300);
-      }
-
-    } catch (error) {
-      if (timeoutRef.current) clearTimeout(timeoutRef.current);
-      addToast({ type: 'error', message: `审批失败: ${error instanceof Error ? error.message : '请重试'}` });
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  // 重置状态
-  const resetState = () => {
-    setShowConfirm(false);
-    setFeedback('');
-    setCoderDecision(null);
-    setTesterDecision(null);
-    setActiveTab('coder');
-    setSelectedFileIndex(0);
-    setSelectedTestFileIndex(0);
-  };
+  }
 
   // 旧版审批（非 CODE_REVIEW 阶段）
   const handleApproveClick = () => {
@@ -420,7 +220,7 @@ export function ApproveDrawer() {
 
     const isMatch = selectedStage?.name === selectedPipeline?.current_stage;
 
-    if (!isMatch) {
+    if (!isMatch || isCodeReviewStage || isSubmitting) {
       addToast({ type: 'warning', message: '当前阶段不是待审批阶段' });
       return;
     }
@@ -445,7 +245,7 @@ export function ApproveDrawer() {
         throw new Error('未选择流水线');
       }
 
-      const response = await apiPost<any>(`/pipeline/${selectedPipeline.id}/approve`, {
+      const response = await apiPost<{ async?: boolean }>(`/pipeline/${selectedPipeline.id}/approve`, {
         notes: feedback
       });
 
@@ -454,26 +254,20 @@ export function ApproveDrawer() {
         timeoutRef.current = null;
       }
 
-      if (response.async || response.data?.async) {
+      if (response.async) {
         addToast({ type: 'info', message: '任务已在后台启动' });
       } else {
         addToast({ type: 'success', message: '操作成功' });
       }
 
       document.dispatchEvent(new CustomEvent('pipeline:approve', {
-        detail: { stageId: selectedStage.id }
+        detail: { stageId: selectedStage?.id }
       }));
 
       queryClient.invalidateQueries({ queryKey: ['pipeline', selectedPipeline.id] });
       queryClient.invalidateQueries({ queryKey: ['pipelines'] });
 
-      setTimeout(() => {
-        closeApproveDrawer();
-        setShowConfirm(false);
-        setFeedback('');
-        setSelectedFileIndex(0);
-        setSelectedTestFileIndex(0);
-      }, 300);
+      closeApproveDrawer();
 
     } catch (error) {
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
@@ -494,7 +288,7 @@ export function ApproveDrawer() {
                       (selectedStage?.name === 'CODING' && selectedPipeline?.current_stage === 'CODE_REVIEW') ||
                       (selectedStage?.name === 'UNIT_TESTING' && selectedPipeline?.current_stage === 'CODE_REVIEW');
 
-    if (!isMatch) {
+    if (!isMatch || isCodeReviewStage || isSubmitting) {
       addToast({ type: 'warning', message: '当前阶段不是待审批阶段' });
       return;
     }
@@ -519,19 +313,11 @@ export function ApproveDrawer() {
       queryClient.invalidateQueries({ queryKey: ['pipelines'] });
 
       document.dispatchEvent(new CustomEvent('pipeline:reject', {
-        detail: { stageId: selectedStage.id, feedback }
+        detail: { stageId: selectedStage?.id, feedback }
       }));
       addToast({ type: 'warning', message: '已拒绝，流程回退中' });
 
-      setTimeout(() => {
-        closeApproveDrawer();
-        setFeedback('');
-        setShowConfirm(false);
-        setCoderDecision(null);
-        setTesterDecision(null);
-        setSelectedFileIndex(0);
-        setSelectedTestFileIndex(0);
-      }, 300);
+      closeApproveDrawer();
 
     } catch (error) {
       addToast({ type: 'error', message: `操作失败: ${error instanceof Error ? error.message : '请重试'}` });
@@ -541,94 +327,42 @@ export function ApproveDrawer() {
   };
 
   const handleClose = () => {
-    setShowConfirm(false);
-    setFeedback('');
-    setCoderDecision(null);
-    setTesterDecision(null);
-    setActiveTab('coder');
-    setSelectedFileIndex(0);
-    setSelectedTestFileIndex(0);
-    closeApproveDrawer();
+    if (!isSubmitting) closeApproveDrawer();
   };
 
-  // 【修复】抽屉打开时重置决策状态，避免残留上次选项
-  // 【新增】根据点击的节点来源自动聚焦到对应 Tab
-  useEffect(() => {
-    if (isApproveDrawerOpen) {
-      setCoderDecision(null);
-      setTesterDecision(null);
-      setFeedback('');
-      setShowConfirm(false);
-      // 根据点击的节点来源自动聚焦到对应 Tab
-      if (selectedNodeSource === 'TESTER') {
-        setActiveTab('tester');
-      } else if (selectedNodeSource === 'CODER') {
-        setActiveTab('coder');
-      } else {
-        setActiveTab('coder');
-      }
-      setSelectedFileIndex(0);
-      setSelectedTestFileIndex(0);
+  const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      handleClose();
     }
-  }, [isApproveDrawerOpen, selectedNodeSource]);
+    if (!event.ctrlKey && !event.metaKey) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (showUnifiedApproval) void handleUnifiedApprove();
+      else handleApproveClick();
+    }
+    if (event.key.toLowerCase() === 'r' && !isCodeReviewStage) {
+      event.preventDefault();
+      void handleReject();
+    }
+    if (event.key.toLowerCase() === 'e' && selectedPipeline) {
+      event.preventDefault();
+      exportPipelineReport(selectedPipeline);
+      addToast({ type: 'success', message: '报告已导出' });
+    }
+  });
 
-  // 【快捷键支持】Ctrl+Enter 批准, Ctrl+R 驳回
   useEffect(() => {
-    if (!isApproveDrawerOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => handleShortcut(event);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Ctrl/Cmd + Enter: 快速批准
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        e.preventDefault();
-        if (showUnifiedApproval) {
-          // CODE_REVIEW 阶段需要确保两个决策都已做出
-          if (coderDecision && testerDecision) {
-            handleUnifiedApprove();
-          } else {
-            addToast({ type: 'warning', message: '请先完成 CODER 和 TESTER 的审批决策' });
-          }
-        } else {
-          handleApproveClick();
-        }
-      }
+  useEffect(() => () => {
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+  }, []);
 
-      // Ctrl/Cmd + R: 快速驳回
-      if ((e.ctrlKey || e.metaKey) && e.key === 'r') {
-        e.preventDefault();
-        if (feedback.trim()) {
-          handleReject();
-        } else {
-          addToast({ type: 'warning', message: '请先填写拒绝理由' });
-          // 聚焦到反馈输入框
-          const feedbackTextarea = document.querySelector('textarea[placeholder*="审批意见"]') as HTMLTextAreaElement;
-          feedbackTextarea?.focus();
-        }
-      }
-
-      // Ctrl/Cmd + E: 导出报告
-      if ((e.ctrlKey || e.metaKey) && e.key === 'e') {
-        e.preventDefault();
-        if (selectedPipeline) {
-          exportPipelineReport(selectedPipeline);
-          addToast({ type: 'success', message: '报告已导出' });
-        }
-      }
-
-      // Escape: 关闭抽屉
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        handleClose();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isApproveDrawerOpen, showUnifiedApproval, coderDecision, testerDecision, feedback, selectedPipeline]);
-
-  // 判断是否显示统一审批 UI（CODE_REVIEW 阶段）
-
-  // 如果抽屉未打开或没有选中阶段，不渲染任何内容
-  if (!isApproveDrawerOpen || !selectedStage) return null;
+  if (!selectedStage) return null;
 
   return (
     <>
@@ -946,47 +680,9 @@ export function ApproveDrawer() {
                     </div>
                   </div>
 
-                  {/* 测试结果摘要 */}
-                  {testingResult && (
-                    <div className={`p-3 rounded-lg text-sm ${
-                      testingResult.overallSuccess || testingResult.testRunSuccess
-                        ? 'bg-status-success/10 text-status-success border border-status-success/30'
-                        : testingResult.testGenerated
-                        ? 'bg-status-warning/10 text-status-warning border border-status-warning/30'
-                        : 'bg-bg-secondary text-text-secondary'
-                    }`}>
-                      <div className="flex items-center gap-2">
-                        {testingResult.overallSuccess || testingResult.testRunSuccess ? (
-                          <CheckCircle2 className="w-4 h-4" />
-                        ) : (
-                          <AlertCircle className="w-4 h-4" />
-                        )}
-                        <span>
-                          {testingResult.overallSuccess
-                            ? '✅ 契约检查通过且所有测试通过'
-                            : testingResult.testRunSuccess
-                            ? '✅ 所有测试通过'
-                            : testingResult.testGenerated
-                            ? `⚠️ 测试未通过${testingResult.testError ? `: ${testingResult.testError}` : ''}`
-                            : '❌ 未生成测试文件'}
-                        </span>
-                      </div>
-                      {testingResult.contractCheck && (
-                        <div className={`text-xs mt-1 ${
-                          testingResult.contractCheck.passed ? 'text-status-success' : 'text-status-error'
-                        }`}>
-                          契约检查: {testingResult.contractCheck.passed ? '通过' : '失败'}
-                          {testingResult.contractCheck.passed
-                            ? ` (${testingResult.contractCheck.total_symbols} 个符号)`
-                            : ` (${testingResult.contractCheck.missing_symbols.length} 个未实现)`}
-                        </div>
-                      )}
-                      {testingResult.retryCount > 0 && (
-                        <div className="text-xs mt-1 text-text-tertiary">
-                          重试次数: {testingResult.retryCount}
-                        </div>
-                      )}
-                    </div>
+                  <QualityGateDetails result={testingResult} />
+                  {(protectedLayer || testingResult?.requires_user_decision) && (
+                    <UserDecisionPanel protectedLayer={protectedLayer} />
                   )}
 
                   {/* 测试文件选择 tab - 多个文件时显示 */}
@@ -1010,23 +706,14 @@ export function ApproveDrawer() {
                   )}
 
                   {/* 【测试用例编辑器】人工编辑测试代码 */}
-                  {currentTestChange && selectedPipeline && (
+                  {currentTestChange && selectedPipeline && !protectedLayer && (
                     <div className="pt-4 border-t border-border-default">
                       <TestCaseEditor
                         pipelineId={selectedPipeline.id}
                         filePath={currentTestChange.fileName}
                         initialContent={currentTestChange.newCode}
                         language={getLanguageFromPath(currentTestChange.fileName)}
-                        onSave={(newContent) => {
-                          // 更新本地状态
-                          const updatedChanges = [...testCodeChanges];
-                          updatedChanges[selectedTestFileIndex] = {
-                            ...currentTestChange,
-                            newCode: newContent
-                          };
-                          // 触发刷新
-                          queryClient.invalidateQueries({ queryKey: ['pipeline', selectedPipeline.id] });
-                        }}
+                        onSave={() => { void queryClient.invalidateQueries({ queryKey: ['pipeline', selectedPipeline.id] }); }}
                         onTestRun={(success) => {
                           // 更新测试结果状态
                           addToast({
@@ -1127,20 +814,22 @@ export function ApproveDrawer() {
 
               {(selectedStage?.name === 'CODING' || selectedStage?.name === 'CODE_REVIEW') && (
                 <CodingPanel
-                  outputData={codingStage?.output_data as Record<string, unknown> | undefined}
+                  outputData={codingStage?.output_data ?? undefined}
                   codeChanges={allCodeChanges} // 【修复】传入 diff 接口获取的完整代码数据
                 />
               )}
 
               {selectedStage?.name === 'UNIT_TESTING' && (
                 <TestingPanel
-                  outputData={testingStage?.output_data as Record<string, unknown> | undefined}
+                  outputData={testingStage?.output_data}
+                  canEdit={reviewPaused}
                   pipelineId={selectedPipeline?.id}
                 />
               )}
 
               {selectedStage?.name === 'DELIVERY' && (
-                <DeliveryPanel outputData={(liveSelectedStage ?? selectedStage).output_data as Record<string, unknown> | undefined} />
+                <DeliveryPanel outputData={liveSelectedStage?.output_data ?? selectedPipeline?.delivery}
+                  onRetry={deliveryRetry ? onRetryDelivery : undefined} isRetrying={isRetryingDelivery} />
               )}
 
               {/* 审批意见 */}
@@ -1158,6 +847,17 @@ export function ApproveDrawer() {
                 />
               </div>
             </>
+          )}
+
+          {(selectedStage.name === 'CODING' || selectedStage.name === 'CODE_REVIEW') && Boolean(codingStage?.output_data?.write_receipts?.length) && (
+            <details className="rounded-lg border border-border-default p-3">
+              <summary>Coder 写入回执</summary>
+              <ul className="font-mono text-xs break-all">
+                {codingStage?.output_data?.write_receipts?.map(file => (
+                  <li key={file.file_path}>{file.file_path}<br />{file.old_hash ?? '∅'} → {file.new_hash ?? '∅'}</li>
+                ))}
+              </ul>
+            </details>
           )}
 
           {/* 超时警告提示 */}
@@ -1186,67 +886,18 @@ export function ApproveDrawer() {
             取消
           </button>
 
-          {/* 【新流程】CODE_REVIEW 阶段显示分别审批按钮 */}
           {showUnifiedApproval ? (
-            <>
-              <button
-                onClick={handleReject}
-                disabled={isSubmitting}
-                className="inline-flex items-center gap-2 px-5 py-2.5 border border-status-error text-status-error rounded-lg text-sm font-medium hover:bg-status-error/10 transition-colors disabled:opacity-50"
-              >
-                <XCircle className="w-4 h-4" />
-                全部拒绝
-              </button>
-
-              {/* 根据当前 Tab 显示对应的单独审批按钮 */}
-              {activeTab === 'coder' && (
-                <button
-                  onClick={handleApproveCoderOnly}
-                  disabled={isSubmitting || !coderDecision}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-all disabled:opacity-50"
-                  title="仅审批代码，测试部分保持当前状态"
-                >
-                  {isSubmitting ? (
-                    <><Loader2 className="w-4 h-4 animate-spin" />处理中...</>
-                  ) : (
-                    <><CheckCircle2 className="w-4 h-4" />{coderDecision === 'accept' ? '批准代码' : '拒绝代码'}</>
-                  )}
-                </button>
-              )}
-
-              {activeTab === 'tester' && (
-                <button
-                  onClick={handleApproveTesterOnly}
-                  disabled={isSubmitting || !testerDecision}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-amber-600 text-white rounded-lg text-sm font-medium hover:bg-amber-700 transition-all disabled:opacity-50"
-                  title="仅审批测试，代码部分保持当前状态"
-                >
-                  {isSubmitting ? (
-                    <><Loader2 className="w-4 h-4 animate-spin" />处理中...</>
-                  ) : (
-                    <><CheckCircle2 className="w-4 h-4" />{testerDecision === 'accept' ? '批准测试' : '拒绝测试'}</>
-                  )}
-                </button>
-              )}
-
-              {activeTab === 'review' && (
-                <button
-                  onClick={handleUnifiedApprove}
-                  disabled={isSubmitting || !coderDecision || !testerDecision}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-brand-primary text-white rounded-lg text-sm font-medium hover:bg-brand-primary-hover transition-all disabled:opacity-50"
-                  title="需要先在 CODER 和 TESTER Tab 中分别做出审批决定"
-                >
-                  {isSubmitting ? (
-                    <><Loader2 className="w-4 h-4 animate-spin" />处理中...</>
-                  ) : (
-                    <><CheckCircle2 className="w-4 h-4" />确认审批</>
-                  )}
-                </button>
-              )}
-            </>
+            <button
+              onClick={handleUnifiedApprove}
+              disabled={isSubmitting || !coderDecision || !testerDecision ||
+                (!qualityPassed && coderDecision === 'accept' && testerDecision === 'accept')}
+              className="btn-primary disabled:opacity-50"
+            >
+              {isSubmitting ? '处理中…' : '确认审批'}
+            </button>
           ) : (
             /* 原有审批按钮（非 CODE_REVIEW 阶段） */
-            selectedPipeline?.status === 'paused' &&
+            !isCodeReviewStage && selectedPipeline?.status === 'paused' &&
             selectedStage?.name === selectedPipeline?.current_stage ? (
               <>
                 <button
@@ -1286,9 +937,9 @@ export function ApproveDrawer() {
                   <span className="px-5 py-2.5 bg-status-success/10 text-status-success rounded-lg text-sm font-medium border border-status-success/30">
                     已通过
                   </span>
-                ) : liveSelectedStage?.status === 'failed' || (liveSelectedStage?.output_data as any)?.rejection_feedback ? (
+                ) : liveSelectedStage?.status === 'failed' || liveSelectedStage?.output_data?.rejection_feedback ? (
                   <span className="px-5 py-2.5 bg-status-error/10 text-status-error rounded-lg text-sm font-medium border border-status-error/30">
-                    已拒绝
+                    阶段未通过
                   </span>
                 ) : (
                   <span className="px-5 py-2.5 bg-bg-tertiary text-text-tertiary rounded-lg text-sm font-medium border border-border-default">

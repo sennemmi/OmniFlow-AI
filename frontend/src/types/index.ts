@@ -30,15 +30,123 @@ export type PipelineStatus = 'running' | 'paused' | 'success' | 'failed';
 // 阶段状态: pending, running, success, failed
 export type StageStatus = 'pending' | 'running' | 'success' | 'failed';
 
-// 交付物信息（与后端 PipelineDeliveryInfo 对齐）
-export interface PipelineDeliveryInfo {
-  git_branch?: string;
-  commit_hash?: string;
-  pr_url?: string;
+export interface WriteReceipt {
+  file_path: string;
+  old_hash?: string | null;
+  new_hash: string | null;
+}
+
+export interface ChangeManifestEntry extends WriteReceipt {
+  old_hash: string | null;
+  change_type: 'add' | 'modify' | 'delete';
+}
+
+export interface ChangedFile {
+  file_path: string;
+  content: string;
+  original_content?: string | null;
+  change_type?: ChangeManifestEntry['change_type'];
+  old_hash?: string | null;
+  new_hash?: string | null;
+}
+
+export interface PipelineDiff {
+  files: ChangedFile[];
+  summary: string;
+}
+
+export interface ContractCheck {
+  success?: boolean;
+  violations?: string[];
+  warnings?: string[];
+  type?: string;
+  // Legacy persisted results.
+  passed?: boolean;
+  missing_symbols?: string[];
+  total_symbols?: number;
+}
+
+export type QualityLayer = 'defense' | 'regression' | 'new_tests';
+
+export interface LayerResult {
+  layer: QualityLayer;
+  passed: boolean;
+  summary: string;
+  failed_tests?: string[];
+  logs?: string;
+  status?: 'PASS' | 'FAIL' | 'SKIP';
+  error_type?: string | null;
+}
+
+export interface TestingResult {
+  test_generated?: boolean;
+  test_run_success?: boolean;
+  overall_success?: boolean;
+  test_error?: string;
+  error?: string | null;
+  failure_cause?: string | null;
+  warning?: string;
+  summary?: string;
+  retry_count?: number;
+  requires_user_decision?: boolean;
+  protected_layer?: 'defense' | 'regression' | null;
+  blocked_writes?: string[];
+  defense_violations?: string[];
+  failed_tests?: string[];
+  contract_check?: ContractCheck | null;
+  test_run_layers?: LayerResult[];
+  layers?: LayerResult[];
+  test_run_logs?: string;
+  test_details?: {
+    layers?: Partial<Record<QualityLayer, LayerResult[]>>;
+    repairs?: Array<{ type?: string; success?: boolean; error?: string }>;
+  };
+  test_files?: ChangedFile[];
+  validated_code_files?: ChangedFile[];
+  change_manifest?: ChangeManifestEntry[];
+  write_receipts?: WriteReceipt[];
+  baseline_commit?: string | null;
+}
+
+export interface DeliveryOutput {
+  git_branch?: string | null;
+  commit_hash?: string | null;
+  pr_url?: string | null;
+  pr_created?: boolean;
+  retryable?: boolean;
+  error?: string | null;
+  error_message?: string | null;
+  execution_summary?: { success: number; total: number };
+  change_manifest?: ChangeManifestEntry[];
+}
+
+export interface PipelineDeliveryInfo extends DeliveryOutput {
   pr_created: boolean;
   summary: string;
-  files_changed: Record<string, unknown>;
-  diff_summary?: string;
+  files_changed: Record<string, number>;
+  diff_summary?: string | null;
+}
+
+export interface PipelineStageOutput extends TestingResult, DeliveryOutput, Record<string, unknown> {
+  testing_result?: TestingResult;
+  coder_output?: { files?: ChangedFile[]; summary?: string };
+  multi_agent_output?: { files?: ChangedFile[]; summary?: string };
+  files?: ChangedFile[];
+  file_names?: string[];
+  files_count?: number;
+  review_report?: ReviewReport;
+  technical_design?: string;
+  feature_description?: string;
+}
+
+export type CodeReviewAction = 'proceed_to_delivery' | 'retry_coding' | 'retry_testing' | 'retry_both';
+
+export interface CodeReviewResponse extends DeliveryOutput {
+  pipeline_id: number;
+  action: CodeReviewAction;
+  status: PipelineStatus;
+  message: string;
+  async?: boolean;
 }
 
 // 阶段信息（与后端 PipelineStageInfo 对齐）
@@ -50,8 +158,8 @@ export interface PipelineStage {
   icon?: string; // 前端扩展：图标名称
   description?: string; // 前端扩展：阶段描述
   technical_design?: string; // 前端扩展：从 output_data 提取的技术设计
-  input_data?: Record<string, unknown>;
-  output_data?: Record<string, unknown>;
+  input_data?: Record<string, unknown> | null;
+  output_data?: PipelineStageOutput | null;
   created_at?: string;
   completed_at?: string;
   duration?: number; // 前端扩展：阶段耗时（秒）
@@ -71,6 +179,7 @@ export interface PipelineListItem {
   status: PipelineStatus;
   current_stage: string | null;
   created_at: string;
+  updated_at?: string | null;
 }
 
 // Pipeline 详情（与后端 PipelineStatusResponse 对齐）
@@ -83,7 +192,8 @@ export interface Pipeline {
   current_stage_index: number;
   created_at: string;
   updated_at: string;
-  delivery?: PipelineDeliveryInfo;
+  delivery?: PipelineDeliveryInfo | null;
+  container_status?: 'running' | 'missing' | 'not_required';
 }
 
 // Pipeline 列表响应（与后端 PipelineListResponse 对齐）

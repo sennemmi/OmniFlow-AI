@@ -1,361 +1,152 @@
-/**
- * OmniFlowAI Injector - Vite HMR 预览模块
- * 处理 AI 修改预览和确认/取消逻辑
- */
-
 import { bus } from './events';
-import { api } from './api';
-import type { PreviewState } from './types';
+import { APIError, api } from './api';
+import type { PreviewFile, PreviewState } from './types';
 
-/**
- * 预览管理器
- */
-class PreviewManager {
-  private state: PreviewState = {
-    isPreviewing: false,
-    filePath: null,
-    originalContent: null,
-    modifiedContent: null,
-    previewBanner: null,
-    escHandler: null,
-    isBatch: false,
-    successCount: 0,
-    failedCount: 0,
-  };
-  private scrollHandler: (() => void) | null = null;
+export class PreviewManager {
+  private files: PreviewFile[] = [];
+  private banner: HTMLElement | null = null;
+  private listeners: Array<() => void> = [];
+  private controls: AbortController | null = null;
+  private restoring = false;
 
-  /**
-   * 初始化预览模块
-   */
   init(): void {
-    this.bindEvents();
+    if (this.listeners.length) return;
+    this.listeners = [
+      bus.on('ui:preview-controls:show', ({ files, failedCount }) => this.show(files, failedCount)),
+      bus.on('ui:preview-controls:hide', () => this.clearControls()),
+    ];
+    if (this.files.length) this.show(this.files);
   }
 
-  /**
-   * 绑定事件监听
-   */
-  private bindEvents(): void {
-    console.log('[PreviewManager] 绑定事件监听');
-    
-    bus.on('ui:preview-controls:show', ({ filePath, originalContent, isBatch, successCount, failedCount }) => {
-      console.log('[PreviewManager] 收到显示预览控制事件:', { filePath, originalContentLength: originalContent?.length, isBatch, successCount, failedCount });
-      this.createPreviewControls(filePath, originalContent, isBatch, successCount, failedCount);
-    });
-
-    bus.on('ui:preview-controls:hide', () => {
-      console.log('[PreviewManager] 收到隐藏预览控制事件');
-      this.clearPreviewUI();
-    });
-    
-    console.log('[PreviewManager] 事件监听绑定完成');
+  dispose(): void {
+    this.listeners.splice(0).forEach(unsubscribe => unsubscribe());
+    this.clearControls();
   }
 
-  /**
-   * 创建预览控制浮层
-   */
-  private createPreviewControls(
-    filePath: string,
-    originalContent: string,
-    isBatch = false,
-    successCount = 0,
-    failedCount = 0
-  ): void {
-    console.log('[PreviewManager] 创建预览控制浮层:', { filePath, originalContentLength: originalContent?.length, isBatch });
-
-    try {
-      // 清除之前的预览 UI
-      this.clearPreviewUI();
-
-      // 保存状态
-      this.state.filePath = filePath;
-      this.state.originalContent = originalContent;
-      this.state.isPreviewing = true;
-      this.state.isBatch = isBatch;
-      this.state.successCount = successCount;
-      this.state.failedCount = failedCount;
-
-      // 添加毛玻璃样式
-      this.injectStyles();
-
-      // 创建预览中提示条
-      const banner = this.createBanner(filePath, originalContent, isBatch, successCount, failedCount);
-      
-      // 检查 document.body 是否存在
-      if (!document.body) {
-        console.error('[PreviewManager] document.body 不存在，无法添加预览横幅');
-        bus.emit('ui:toast', { message: '预览界面创建失败：页面未加载完成', type: 'error' });
-        return;
-      }
-      
-      document.body.appendChild(banner);
-      this.state.previewBanner = banner;
-
-      // 绑定滚动事件，让横幅跟随页面
-      this.bindScrollHandler();
-
-      console.log('[PreviewManager] 预览横幅已添加到 DOM');
-    } catch (error) {
-      console.error('[PreviewManager] 创建预览控制浮层失败:', error);
-      bus.emit('ui:toast', { message: '预览界面创建失败', type: 'error' });
-    }
+  private clearControls(): void {
+    this.controls?.abort();
+    this.controls = null;
+    this.banner?.remove();
+    this.banner = null;
   }
 
-  /**
-   * 绑定滚动事件处理器
-   */
-  private bindScrollHandler(): void {
-    // 移除旧的处理器
-    if (this.scrollHandler) {
-      window.removeEventListener('scroll', this.scrollHandler);
-    }
-
-    // 保存横幅的初始位置
-    const banner = this.state.previewBanner;
-    if (!banner) return;
-
-    const initialTop = 16; // 固定距离顶部的距离
-
-    // 创建新的滚动处理器
-    this.scrollHandler = () => {
-      if (banner && this.state.isPreviewing) {
-        // 横幅保持固定在顶部，不随页面滚动
-        banner.style.position = 'fixed';
-        banner.style.top = `${initialTop}px`;
-      }
-    };
-
-    window.addEventListener('scroll', this.scrollHandler, { passive: true });
+  private finish(): void {
+    this.files = [];
+    this.clearControls();
   }
 
-  /**
-   * 注入预览样式
-   */
-  private injectStyles(): void {
-    const styleId = 'omni-preview-styles';
-    if (document.getElementById(styleId)) return;
+  private show(files: PreviewFile[], failedCount = 0): void {
+    if (!files.length) return;
+    this.clearControls();
+    this.files = [...files];
+    this.controls = new AbortController();
+    const { signal } = this.controls;
 
-    const style = document.createElement('style');
-    style.id = styleId;
-    style.textContent = `
-      @keyframes omni-slide-down {
-        from { transform: translateY(-100%); opacity: 0; }
-        to { transform: translateY(0); opacity: 1; }
-      }
-      @keyframes omni-pulse {
-        0%, 100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.4); }
-        50% { box-shadow: 0 0 0 8px rgba(59, 130, 246, 0); }
-      }
-      .omni-preview-spinner {
-        animation: omni-spin 1s linear infinite;
-      }
-      @keyframes omni-spin {
-        to { transform: rotate(360deg); }
-      }
-    `;
-    
-    // 检查 document.head 是否存在
-    if (!document.head) {
-      console.error('[PreviewManager] document.head 不存在，无法添加样式');
-      return;
-    }
-    
-    document.head.appendChild(style);
-  }
-
-  /**
-   * 创建预览横幅
-   */
-  private createBanner(
-    filePath: string,
-    originalContent: string,
-    isBatch = false,
-    successCount = 0,
-    failedCount = 0
-  ): HTMLElement {
-    console.log('[PreviewManager] createBanner 开始:', { filePath, originalContentLength: originalContent?.length, isBatch, successCount, failedCount });
-    
-    const banner = document.createElement('div');
+    const banner = document.createElement('section');
     banner.id = 'omni-preview-banner';
-    console.log('[PreviewManager] banner 元素创建成功');
-    banner.style.cssText = `
-      position: fixed;
-      top: 16px;
-      left: 50%;
-      transform: translateX(-50%);
-      background: rgba(15, 23, 42, 0.85);
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      color: white;
-      padding: 16px 32px;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      gap: 32px;
-      z-index: 999999;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-      border-radius: 16px;
-      box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.05);
-      animation: omni-slide-down 0.4s cubic-bezier(0.16, 1, 0.3, 1);
-      min-width: 560px;
-    `;
+    banner.setAttribute('aria-label', '源码预览');
+    banner.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;max-width:min(88vw,760px);background:#0f172a;color:white;border-radius:12px;padding:16px;box-shadow:0 12px 24px #0005;font:14px system-ui';
+    this.banner = banner;
+    const status = document.createElement('p');
+    status.setAttribute('role', 'status');
+    status.textContent = '已应用 ' + files.length + ' 个预览文件' + (failedCount ? '，' + failedCount + ' 个文件未能应用' : '');
+    banner.append(status);
 
-    const eyeIcon = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: #60a5fa;"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
-    const closeIcon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
-    const checkIcon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+    const actions = document.createElement('div');
+    actions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-top:10px';
+    banner.append(actions);
+    const cancel = this.button(actions, '取消恢复', 'omni-preview-cancel-btn');
+    const keep = this.button(actions, '确认保持', 'omni-preview-confirm-btn');
+    const discard = this.button(actions, '放弃恢复，保留工作区文件', 'omni-preview-discard-btn');
+    discard.hidden = true;
+    discard.style.display = 'none';
 
-    // 批量修改显示不同的文案
-    const title = isBatch ? '批量预览模式' : '预览模式';
-    const subtitle = isBatch
-      ? `${successCount} 个文件已更新，${failedCount > 0 ? `${failedCount} 个失败，` : ''}查看效果后确认或取消`
-      : 'Vite 热更新已应用变更，查看效果后确认或取消';
-
-    banner.innerHTML = `
-      <div style="display: flex; align-items: center; gap: 16px;">
-        <div style="width: 44px; height: 44px; background: linear-gradient(135deg, rgba(59, 130, 246, 0.2), rgba(147, 51, 234, 0.2)); border-radius: 12px; display: flex; align-items: center; justify-content: center; border: 1px solid rgba(96, 165, 250, 0.3); animation: omni-pulse 2s infinite;">${eyeIcon}</div>
-        <div>
-          <div style="font-weight: 600; font-size: 15px; letter-spacing: -0.01em; color: #f8fafc;">${title}</div>
-          <div style="font-size: 13px; color: #94a3b8; margin-top: 2px;">${subtitle}</div>
-        </div>
-      </div>
-      <div style="display: flex; gap: 10px;">
-        <button id="omni-preview-cancel-btn" style="padding: 10px 20px; background: rgba(255, 255, 255, 0.05); color: #e2e8f0; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 10px; font-size: 13px; cursor: pointer; transition: all 0.2s ease; font-weight: 500; display: flex; align-items: center; gap: 8px; letter-spacing: 0.01em;">${closeIcon}<span>取消恢复</span></button>
-        <button id="omni-preview-confirm-btn" style="padding: 10px 20px; background: linear-gradient(135deg, #059669, #10b981); color: white; border: none; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; transition: all 0.2s ease; display: flex; align-items: center; gap: 8px; letter-spacing: 0.01em; box-shadow: 0 4px 14px rgba(16, 185, 129, 0.3);">${checkIcon}<span>确认保持</span></button>
-      </div>
-    `;
-
-    // 绑定事件
-    const cancelBtn = banner.querySelector<HTMLButtonElement>('#omni-preview-cancel-btn');
-    const confirmBtn = banner.querySelector<HTMLButtonElement>('#omni-preview-confirm-btn');
-    console.log('[PreviewManager] 按钮元素查询:', { cancelBtn: !!cancelBtn, confirmBtn: !!confirmBtn });
-
-    cancelBtn?.addEventListener('click', () => {
-      console.log('[PreviewManager] 取消按钮点击');
-      this.handleCancel(filePath, originalContent);
-    });
-
-    confirmBtn?.addEventListener('click', () => {
-      console.log('[PreviewManager] 确认按钮点击');
-      this.handleConfirm(filePath);
-    });
-
-    // ESC 取消
-    const escHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        console.log('[PreviewManager] ESC 按下');
-        this.handleCancel(filePath, originalContent);
-      }
-    };
-    document.addEventListener('keydown', escHandler);
-    this.state.escHandler = escHandler;
-
-    console.log('[PreviewManager] createBanner 完成');
-    return banner;
+    cancel.addEventListener('click', () => { void this.cancel(); }, { signal });
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.defaultPrevented || !this.banner) return;
+      event.preventDefault();
+      void this.cancel();
+    }, { signal });
+    keep.addEventListener('click', () => {
+      if (this.restoring) return;
+      const filePaths = this.files.map(file => file.filePath);
+      this.finish();
+      bus.emit('action:preview:confirm', { filePaths });
+    }, { signal });
+    discard.addEventListener('click', () => {
+      if (this.restoring) return;
+      this.finish();
+      bus.emit('action:preview:cancel', { discarded: true });
+    }, { signal });
+    document.body.append(banner);
   }
 
-  /**
-   * 处理确认
-   */
-  private handleConfirm(filePath: string): void {
-    this.clearPreviewUI();
-    this.resetState();
-    bus.emit('action:preview:confirm', { filePath });
+  private button(container: HTMLElement, text: string, id: string): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = id;
+    button.textContent = text;
+    button.style.cssText = 'border:1px solid #64748b;border-radius:6px;padding:6px 10px;background:#1e293b;color:white;cursor:pointer';
+    container.append(button);
+    return button;
   }
 
-  /**
-   * 处理取消
-   */
-  private async handleCancel(filePath: string, originalContent: string): Promise<void> {
-    bus.emit('ui:progress:show', {});
-    bus.emit('ui:progress:update', { status: '正在恢复原始文件...', percent: 50 });
-
+  async cancel(): Promise<void> {
+    if (this.restoring || !this.files.length) return;
+    this.restoring = true;
+    const buttons = this.banner?.querySelectorAll('button');
+    buttons?.forEach(button => { button.disabled = true; });
+    const pending: PreviewFile[] = [];
+    const problems: string[] = [];
     try {
-      await api.writeFile(filePath, originalContent);
+      for (const file of this.files) {
+        try {
+          const current = await api.readFile(file.filePath);
+          if (current.content_hash === file.originalHash) continue;
 
-      this.clearPreviewUI();
-      this.resetState();
-
-      bus.emit('ui:progress:update', { status: '已恢复原始文件', percent: 100 });
-      setTimeout(() => {
-        bus.emit('ui:progress:hide', undefined);
-        bus.emit('action:preview:cancel', { filePath, originalContent });
-      }, 1000);
-    } catch (error) {
-      bus.emit('ui:progress:update', {
-        status: `恢复失败: ${error instanceof Error ? error.message : '未知错误'}`,
-        percent: 0,
-      });
-      bus.emit('ui:toast', {
-        message: `恢复失败: ${error instanceof Error ? error.message : '未知错误'}`,
-        type: 'error',
-      });
-      setTimeout(() => bus.emit('ui:progress:hide', undefined), 3000);
+          if (current.content_hash !== file.previewHash &&
+              !window.confirm('恢复冲突：' + file.filePath + ' 在预览写入后已发生变化。确认覆盖当前内容并恢复原文件？点击取消保留当前文件。')) {
+            pending.push(file);
+            problems.push(file.filePath + ' 存在外部修改');
+            continue;
+          }
+          // Even after explicit confirmation, require the version just shown to the user.
+          await api.writeFile(file.filePath, file.originalContent, current.content_hash);
+        } catch (error) {
+          pending.push(file);
+          const reason = error instanceof APIError && error.statusCode === 409
+            ? '文件在恢复期间再次发生变化'
+            : error instanceof Error ? error.message : '未知错误';
+          problems.push(file.filePath + '：' + reason);
+        }
+      }
+      this.files = pending;
+      if (!pending.length) {
+        this.finish();
+        bus.emit('action:preview:cancel', { discarded: false });
+      } else {
+        const status = this.banner?.querySelector('[role="status"]');
+        const keep = this.banner?.querySelector<HTMLButtonElement>('#omni-preview-confirm-btn');
+        const discard = this.banner?.querySelector<HTMLButtonElement>('#omni-preview-discard-btn');
+        if (status) status.textContent = '以下文件未恢复：' + problems.join('；');
+        if (keep) keep.hidden = true;
+        if (discard) {
+          discard.hidden = false;
+          discard.style.display = '';
+        }
+        bus.emit('ui:toast', { message: '部分文件尚未恢复，请处理恢复冲突。', type: 'warning' });
+      }
+    } finally {
+      this.restoring = false;
+      buttons?.forEach(button => { button.disabled = false; });
     }
   }
 
-  /**
-   * 清除预览 UI
-   */
-  private clearPreviewUI(): void {
-    if (this.state.previewBanner) {
-      this.state.previewBanner.remove();
-    }
-
-    if (this.state.escHandler) {
-      document.removeEventListener('keydown', this.state.escHandler);
-    }
-
-    if (this.scrollHandler) {
-      window.removeEventListener('scroll', this.scrollHandler);
-      this.scrollHandler = null;
-    }
-
-    this.state.previewBanner = null;
-    this.state.escHandler = null;
-  }
-
-  /**
-   * 重置状态
-   */
-  private resetState(): void {
-    // 清理滚动事件处理器
-    if (this.scrollHandler) {
-      window.removeEventListener('scroll', this.scrollHandler);
-      this.scrollHandler = null;
-    }
-    
-    this.state = {
-      isPreviewing: false,
-      filePath: null,
-      originalContent: null,
-      modifiedContent: null,
-      previewBanner: null,
-      escHandler: null,
-      isBatch: false,
-      successCount: 0,
-      failedCount: 0,
-    };
-  }
-
-  /**
-   * 开始预览（兼容旧 API）
-   */
-  async startPreview(): Promise<void> {
-    // 这个方法现在由 Pipeline 模块调用
-    // 实际逻辑已经迁移到 PipelineManager.handleQuickModify
-    console.warn('[PreviewManager] startPreview is deprecated, use PipelineManager instead');
-  }
-
-  /**
-   * 获取预览状态
-   */
   getPreviewState(): PreviewState {
-    return { ...this.state };
+    return { isPreviewing: Boolean(this.files.length), files: [...this.files] };
   }
 }
 
-// 导出单例
 export const preview = new PreviewManager();
 export const PreviewModule = preview;
-
 export default preview;

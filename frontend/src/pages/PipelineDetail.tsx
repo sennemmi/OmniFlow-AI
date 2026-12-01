@@ -35,13 +35,16 @@ import {
   Square,
   RotateCcw,
 } from 'lucide-react';
-import { apiGet, apiPost } from '@utils/axios';
+import { ApiRequestError, apiGet, apiPost } from '@utils/axios';
 import { usePipelineStore } from '@stores/pipelineStore';
 import { PipelineNode, ApproveDrawer, ThoughtLog, PipelineSkeleton } from '@components/Pipeline';
 import { usePipelineFlow, statusConfig, STAGE_CONFIG, STAGE_ORDER, stageMapping } from '@hooks/usePipelineFlow';
 import { usePipelineNotification } from '@hooks/usePipelineNotification';
 import { formatMetricDuration, getStageMetrics } from '@utils/pipelineMetrics';
-import type { Pipeline, PipelineStage } from '@types';
+import { useUIStore } from '@stores/uiStore';
+import { getRetryableDelivery } from '@utils/pipelineQuality';
+import { DeliveryPanel } from '@components/Pipeline/DeliveryPanel';
+import type { CodeReviewResponse, Pipeline, PipelineNodeData, PipelineStage } from '@types';
 
 // ============================================
 // 流水线详情页 - React Flow 横向布局（集成作战室）
@@ -61,7 +64,7 @@ const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
 
 // 自定义节点类型 - 显式声明类型避免 TypeScript 报错
 const nodeTypes: NodeTypes = {
-  pipelineNode: PipelineNode as any,
+  pipelineNode: PipelineNode,
 };
 
 export function PipelineDetail() {
@@ -71,6 +74,8 @@ export function PipelineDetail() {
   const [showThoughtLog, setShowThoughtLog] = useState(true);
   const [isTerminating, setIsTerminating] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
+  const [isRetryingDelivery, setIsRetryingDelivery] = useState(false);
+  const addToast = useUIStore(state => state.addToast);
 
   // 验证并转换 Pipeline ID
   const pipelineId = rawId ? parseInt(rawId, 10) : NaN;
@@ -79,12 +84,12 @@ export function PipelineDetail() {
   // 获取流水线详情（动态轮询）
   const { data: response, isLoading, isFetching, refetch, error } = useQuery<Pipeline>({
     queryKey: ['pipeline', pipelineId],
-    queryFn: () => apiGet(`/pipeline/${pipelineId}/status`),
+    queryFn: ({ signal }) => apiGet(`/pipeline/${pipelineId}/status`, undefined, signal),
     enabled: isValidId,
-    retry: (failureCount, error: any) => {
+    retry: (failureCount, error) => {
       // 【优化】如果 Pipeline 不存在（404），最多重试 3 次
       // 给后端一些时间完成数据持久化
-      if (error?.response?.status === 404 && failureCount < 3) {
+      if (error instanceof ApiRequestError && error.status === 404 && failureCount < 3) {
         return true;
       }
       return false;
@@ -105,6 +110,7 @@ export function PipelineDetail() {
 
   // 直接使用后端返回的数据
   const pipeline = response || null;
+  const retryableDelivery = getRetryableDelivery(pipeline);
 
   // 终止 Pipeline
   const handleTerminate = useCallback(async () => {
@@ -139,22 +145,33 @@ export function PipelineDetail() {
 
     setIsRetrying(true);
     try {
-      const response = await apiPost<{ success?: boolean; data?: { success?: boolean }; error?: string; message?: string }>(`/pipeline/${pipelineId}/retry`, {});
-
-      if (response.success || response.data?.success) {
-        alert('重试已启动，Pipeline 将重新开始执行');
-        // 刷新状态
-        refetch();
-      } else {
-        alert('重试失败: ' + (response.error || response.message || '未知错误'));
-      }
+      await apiPost('/pipeline/' + pipelineId + '/retry', {});
+      await refetch();
+      addToast({ type: 'info', message: '流水线重试已启动' });
     } catch (error) {
       console.error('重试 Pipeline 失败:', error);
       alert('重试失败: ' + (error as Error).message);
     } finally {
       setIsRetrying(false);
     }
-  }, [pipeline, pipelineId, refetch]);
+  }, [pipeline, pipelineId, refetch, addToast]);
+
+  const handleRetryDelivery = useCallback(async () => {
+    if (!retryableDelivery || isRetryingDelivery) return;
+    setIsRetryingDelivery(true);
+    try {
+      const result = await apiPost<CodeReviewResponse>('/pipeline/' + pipelineId + '/approve-code-review', {
+        approve_coding: true, approve_testing: true, feedback: '',
+      });
+      addToast({ type: result.pr_created ? 'success' : 'warning', message: result.message });
+    } catch (error) {
+      addToast({ type: 'error', message: error instanceof Error ? error.message : '重试交付失败' });
+    } finally {
+      await refetch();
+      setIsRetryingDelivery(false);
+    }
+  }, [retryableDelivery, isRetryingDelivery, pipelineId, addToast, refetch]);
+
 
   // 使用 usePipelineFlow Hook 管理流程图状态
   const {
@@ -170,7 +187,7 @@ export function PipelineDetail() {
   usePipelineNotification(pipelineId ? Number(pipelineId) : null);
 
   // React Flow 状态
-  const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>([]);
+  const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode<PipelineNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
   // 同步 flowNodes/flowEdges 到 React Flow 状态
@@ -187,12 +204,12 @@ export function PipelineDetail() {
   }, [pipeline, setSelectedPipeline]);
 
   // 节点点击处理 - 修复抽屉唤起
-  const handleNodeClick: NodeMouseHandler = useCallback(
+  const handleNodeClick: NodeMouseHandler<FlowNode<PipelineNodeData>> = useCallback(
     (_event, node) => {
       if (!pipeline) return;
 
       const stageId = node.id as string; // CODER 或 TESTER
-      const isClickable = node.data?.isClickable as boolean;
+      const isClickable = node.data?.isClickable;
 
       // 【修复】添加非空保护，使用 ?? [] 兜底
       const stages = pipeline.stages ?? [];
@@ -238,7 +255,7 @@ export function PipelineDetail() {
       }
 
       // 兜底：使用节点上的 backendStage
-      const backendStage = node.data?.backendStage as PipelineStage;
+      const backendStage = node.data?.backendStage;
       if (isClickable && backendStage) {
         openApproveDrawer(backendStage, nodeSource);
       } else if (backendStage?.output_data) {
@@ -291,7 +308,7 @@ export function PipelineDetail() {
 
   // 【优化】Pipeline 不存在时的处理
   if (!pipeline) {
-    const isNotFound = (error as any)?.response?.status === 404;
+    const isNotFound = error instanceof ApiRequestError && error.status === 404;
     return (
       <div className="h-full flex flex-col items-center justify-center">
         <AlertCircle className="w-12 h-12 text-status-error mb-4" />
@@ -560,7 +577,12 @@ export function PipelineDetail() {
       <StageMetrics pipeline={pipeline} />
 
       {/* 审批抽屉 */}
-      <ApproveDrawer />
+      {retryableDelivery && (
+        <section className="mt-4">
+          <DeliveryPanel outputData={retryableDelivery} onRetry={handleRetryDelivery} isRetrying={isRetryingDelivery} />
+        </section>
+      )}
+      <ApproveDrawer onRetryDelivery={handleRetryDelivery} isRetryingDelivery={isRetryingDelivery} />
     </div>
   );
 }
@@ -656,8 +678,8 @@ function StageMetrics({ pipeline }: StageMetricsProps) {
 
     // 从 output_data 中估算代码行数（这是业务逻辑，保留）
     let lines = 0;
-    const outputData = stage.output_data as Record<string, unknown> | undefined;
-    const files = outputData?.multi_agent_output?.files as Array<{ content?: string }> | undefined;
+    const outputData = stage.output_data;
+    const files = outputData?.multi_agent_output?.files ?? outputData?.files;
     if (files) {
       lines = files.reduce((acc, file) => acc + (file.content?.split('\n').length ?? 0), 0);
     }

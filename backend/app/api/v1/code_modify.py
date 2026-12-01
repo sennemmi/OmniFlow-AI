@@ -21,6 +21,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
+from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Request, Depends
 from pydantic import BaseModel, Field
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -35,6 +36,8 @@ from app.utils.code_modify_helper import (
     validate_file_path,
     read_file_content,
     write_file_content,
+    file_content_hash,
+    CONTENT_CONFLICT,
     build_element_context,
 )
 
@@ -442,6 +445,7 @@ async def get_file_content(
                 "path": file_path,
                 "content": content,
                 "size": len(content),
+                "content_hash": file_content_hash(content),
             },
             request_id=request_id
         )
@@ -458,6 +462,7 @@ class FileContentUpdateRequest(BaseModel):
     """文件内容更新请求"""
     path: str = Field(..., description="文件路径")
     content: str = Field(..., description="文件内容")
+    expected_hash: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 @router.put(
@@ -478,13 +483,13 @@ async def update_file_content(
 
     try:
         # 写入文件内容
-        success, error_msg = write_file_content(data.path, data.content)
+        success, error_msg = write_file_content(data.path, data.content, expected_hash=data.expected_hash)
 
         if not success:
-            return error_response(
-                error=error_msg,
-                request_id=request_id
-            )
+            response = error_response(error=error_msg, request_id=request_id)
+            if error_msg == CONTENT_CONFLICT:
+                return JSONResponse(status_code=409, content=response.model_dump())
+            return response
 
         file_path = process_file_path(data.path)
 
@@ -492,6 +497,7 @@ async def update_file_content(
             data={
                 "path": file_path,
                 "size": len(data.content),
+                "content_hash": file_content_hash(data.content),
             },
             request_id=request_id
         )

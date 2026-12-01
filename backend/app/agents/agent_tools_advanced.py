@@ -247,11 +247,11 @@ class AgentToolsAdvanced:
                 loop = asyncio.get_running_loop()
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     future = executor.submit(
-                        lambda: asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=15))
+                        lambda: asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=15, unprivileged=True))
                     )
                     exec_result = future.result(timeout=30)
             except RuntimeError:
-                exec_result = asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=15))
+                exec_result = asyncio.run(sandbox_manager.exec(self._file_service.pipeline_id, cmd, timeout=15, unprivileged=True))
 
             files: List[Path] = []
             if exec_result.exit_code == 0:
@@ -285,13 +285,13 @@ class AgentToolsAdvanced:
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     future = executor.submit(
                         lambda: asyncio.run(sandbox_manager.exec(
-                            self._file_service.pipeline_id, cmd, timeout=10
+                            self._file_service.pipeline_id, cmd, timeout=10, unprivileged=True
                         ))
                     )
                     exec_result = future.result(timeout=20)
             except RuntimeError:
                 exec_result = asyncio.run(sandbox_manager.exec(
-                    self._file_service.pipeline_id, cmd, timeout=10
+                    self._file_service.pipeline_id, cmd, timeout=10, unprivileged=True
                 ))
 
             matched: set = set()

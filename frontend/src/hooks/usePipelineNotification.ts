@@ -111,7 +111,7 @@ export function usePipelineNotification(
             playCompleteSound();
 
             // 获取真实的 PR URL
-            const prUrl = data.delivery?.pr_url;
+            const prUrl = data.delivery?.pr_created ? data.delivery.pr_url ?? undefined : undefined;
 
             // 浏览器通知
             sendBrowserNotification(

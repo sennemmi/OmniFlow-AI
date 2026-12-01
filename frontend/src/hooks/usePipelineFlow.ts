@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useState, useEffect } from 'react';
+import { useCallback, useMemo, useState, useEffect, useRef } from 'react';
 import { Position, type Node, type Edge } from '@xyflow/react';
-import type { Pipeline, PipelineStage } from '@types';
+import { getLayerResults, getProtectedLayer, getRetryableDelivery, getTestingResult } from '@utils/pipelineQuality';
+import type { Pipeline, PipelineStage, PipelineNodeData, PipelineStatus, StageStatus } from '@types';
 
 // ============================================
 // Pipeline Flow 状态管理和节点/边构建 Hook
@@ -85,34 +86,15 @@ export function getStageStatus(
   backendStages: PipelineStage[],
   currentStage: string | null,
   pipelineStatus: string
-): string {
-  // 建立后端阶段名到前端节点名的映射
-  const backendToFrontendMap: Record<string, string> = {
-    'REQUIREMENT': 'REQUIREMENT',
-    'DESIGN': 'DESIGN',
-    'CODING': 'CODER',
-    'UNIT_TESTING': 'TESTER',
-    'CODE_REVIEW': 'CODER',
-    'DELIVERY': 'DELIVERY'
-  };
+): StageStatus {
+  const stages = backendStages.slice().reverse();
+  const backendStage = stageName === 'CODER'
+    ? stages.find(stage => stage.name === 'CODING') ?? stages.find(stage => stage.name === 'CODE_REVIEW')
+    : stages.find(stage => stageMapping[stage.name] === stageName);
+  if (backendStage) return backendStage.status;
 
-  // 找到此前端节点对应的后端 Stage 记录
-  const backendStage = backendStages.slice().reverse().find(
-    s => backendToFrontendMap[s.name] === stageName
-  );
-
-  // 如果后端有记录，直接返回其状态
-  if (backendStage) {
-    return backendStage.status;
-  }
-
-  // 没有记录时，根据当前阶段推断
-  const mappedCurrentStage = currentStage ? backendToFrontendMap[currentStage] : null;
-  const currentIndex = STAGE_ORDER.indexOf(mappedCurrentStage || '');
-  const thisIndex = STAGE_ORDER.indexOf(stageName);
-
-  if (currentIndex === -1) return 'pending';
-  if (thisIndex < currentIndex) return 'success';
+  if (pipelineStatus === 'success') return 'success';
+  if (currentStage && stageMapping[currentStage] === stageName && pipelineStatus === 'running') return 'running';
   return 'pending';
 }
 
@@ -120,10 +102,10 @@ export function getStageStatus(
 export function buildFlowElements(
   backendStages: PipelineStage[],
   currentStage: string | null,
-  pipelineStatus: string,
+  pipelineStatus: PipelineStatus,
   animationState: 'normal' | 'fast' | 'rollback'
-): { nodes: Node[]; edges: Edge[] } {
-  const nodes: Node[] = [];
+): { nodes: Node<PipelineNodeData>[]; edges: Edge[] } {
+  const nodes: Node<PipelineNodeData>[] = [];
   const edges: Edge[] = [];
   const nodeWidth = 180;
   const horizontalGap = 60;
@@ -152,69 +134,35 @@ export function buildFlowElements(
     // 判断是否是当前阶段
     const isCurrentStage = stageMapping[currentStage || ''] === stageName;
 
-    // 【新流程】CODING 阶段需要审批，TESTER 只展示测试结果，不审批
-    const isCodingStage = currentStage === 'CODING';
-    const isCodeReviewStage = currentStage === 'CODE_REVIEW';
-    const isCoder = stageName === 'CODER';
     const isTester = stageName === 'TESTER';
-    // CODER 节点在 CODING 或 CODE_REVIEW 阶段都显示为可审批
-    const isPendingApproval = (isCodingStage && isCoder) || (isCodeReviewStage && isCoder);
+    const isBranch = isTester || stageName === 'CODER';
+    const testing = isTester ? getTestingResult(backendStage?.output_data) : undefined;
+    const deliveryRetry = stageName === 'DELIVERY' && pipelineStatus === 'paused' &&
+      backendStage?.output_data?.retryable && backendStage.output_data.pr_created === false;
+    const awaitingReview = pipelineStatus === 'paused' && currentStage === 'CODE_REVIEW';
+    const isPending = Boolean(deliveryRetry || (awaitingReview && isBranch) ||
+      (isCurrentStage && pipelineStatus === 'paused'));
 
-    // 节点样式 - 根据状态设置
     let nodeClassName = '';
-    if ((isCurrentStage && pipelineStatus === 'paused') || isPendingApproval) {
-      // 等待审批：静态橙色高亮边框 + 待审批标签
+    if (isPending) {
       nodeClassName = 'ring-2 ring-status-warning ring-offset-2';
-    } else if (isCurrentStage && pipelineStatus === 'running') {
-      // 执行中：蓝色呼吸灯
+    } else if (status === 'running') {
       nodeClassName = 'ring-2 ring-brand-primary ring-offset-2 animate-pulse';
     } else if (status === 'pending') {
-      // 未执行：降低透明度
       nodeClassName = 'opacity-50';
-    } else if (animationState === 'rollback' && status === 'rejected') {
-      nodeClassName = 'animate-pulse';
     }
 
-    // 修复：只要有 output_data 就可以点击查看（包括 CODING 自动编码阶段）
-    const hasOutputData = !!backendStage?.output_data;
-    // 【修改】TESTER 节点在测试失败且需要用户决策时也显示待审批提示
-    const testingResult = backendStage?.output_data?.testing_result;
-    const requiresUserDecision = testingResult?.requires_user_decision || testingResult?.warning;
-    const isPending = (isCurrentStage && pipelineStatus === 'paused' && !isTester) || isPendingApproval ||
-                      (isTester && requiresUserDecision); // TESTER 节点需要用户决策时也显示待审批
-
-    // 【新增】为 TESTER 节点构建详细的测试状态描述
     let nodeDescription = backendStage?.description || config.description;
-    if (stageName === 'TESTER' && backendStage?.output_data) {
-      const testingResult = backendStage.output_data.testing_result || {};
-      const testRunSuccess = backendStage.output_data.test_run_success;
-      const contractCheck = backendStage.output_data.contract_check;
-      const layers = backendStage.output_data.layers || [];
-
-      // 构建测试状态描述
+    if (deliveryRetry) nodeDescription = 'PR 未创建，等待重试';
+    if (testing) {
       const parts: string[] = [];
-
-      // 契约检查状态
-      if (contractCheck) {
-        parts.push(contractCheck.passed ? '✓ 契约检查通过' : '✗ 契约检查失败');
-      }
-
-      // 分层测试状态
-      if (layers.length > 0) {
-        const passedLayers = layers.filter((l: any) => l.passed).length;
-        parts.push(`${passedLayers}/${layers.length} 层测试通过`);
-      }
-
-      // 修复状态
-      if (testRunSuccess === false) {
-        parts.push('修复失败');
-      } else if (testRunSuccess === true && layers.some((l: any) => !l.passed)) {
-        parts.push('✓ 修复成功');
-      }
-
-      if (parts.length > 0) {
-        nodeDescription = parts.join(' | ');
-      }
+      const contract = testing.contract_check;
+      if (contract) parts.push((contract.success ?? contract.passed) ? '契约通过' : '契约失败');
+      const layers = getLayerResults(testing).flatMap(({ layer }) => layer ? [layer] : []);
+      const passed = layers.filter(layer => layer.passed && layer.status !== 'SKIP').length;
+      if (layers.length) parts.push(passed + '/3 层通过');
+      if (getProtectedLayer(testing) || testing.requires_user_decision) parts.push('需人工审查');
+      if (parts.length) nodeDescription = parts.join(' · ');
     }
 
     nodes.push({
@@ -227,12 +175,12 @@ export function buildFlowElements(
         status: status,
         description: nodeDescription,
         stageId: stageName,
-        isClickable: isPending || hasOutputData, // 修复：待审批或有数据都可点击
+        isClickable: isPending || Boolean(backendStage?.output_data), // 修复：待审批或有数据都可点击
         backendStage: backendStage,
         isPendingApproval: isPending,
       },
-      sourcePosition: stageName === 'DESIGN' ? Position.Right : Position.Right,
-      targetPosition: stageName === 'DELIVERY' ? Position.Left : Position.Left,
+      sourcePosition: Position.Right,
+      targetPosition: Position.Left,
       className: nodeClassName,
     });
   });
@@ -289,7 +237,7 @@ export function buildFlowElements(
 
 // Hook 返回类型
 export interface UsePipelineFlowReturn {
-  nodes: Node[];
+  nodes: Node<PipelineNodeData>[];
   edges: Edge[];
   animationState: 'normal' | 'fast' | 'rollback';
   setAnimationState: (state: 'normal' | 'fast' | 'rollback') => void;
@@ -365,7 +313,7 @@ export function usePipelineFlow(pipeline: Pipeline | null): UsePipelineFlowRetur
 
   // 是否显示审批按钮
   const showApproveButton = useMemo(() => {
-    return pipeline?.status === 'paused';
+    return pipeline?.status === 'paused' && !getRetryableDelivery(pipeline);
   }, [pipeline]);
 
   // 判断是否已完成
@@ -373,37 +321,24 @@ export function usePipelineFlow(pipeline: Pipeline | null): UsePipelineFlowRetur
     return pipeline?.status === 'success' || pipeline?.status === 'failed';
   }, [pipeline]);
 
-  // 监听批准事件 - 流光加速动画
+  const animationTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const animate = useCallback((state: 'fast' | 'rollback') => {
+    clearTimeout(animationTimer.current);
+    setAnimationState(state);
+    animationTimer.current = setTimeout(() => setAnimationState('normal'), 3000);
+  }, []);
+  const handleApproveAnimation = useCallback(() => animate('fast'), [animate]);
+  const handleRejectAnimation = useCallback(() => animate('rollback'), [animate]);
+
   useEffect(() => {
-    const handleApprove = () => {
-      setAnimationState('fast');
-      setTimeout(() => setAnimationState('normal'), 3000);
+    document.addEventListener('pipeline:approve', handleApproveAnimation);
+    document.addEventListener('pipeline:reject', handleRejectAnimation);
+    return () => {
+      clearTimeout(animationTimer.current);
+      document.removeEventListener('pipeline:approve', handleApproveAnimation);
+      document.removeEventListener('pipeline:reject', handleRejectAnimation);
     };
-    document.addEventListener('pipeline:approve', handleApprove);
-    return () => document.removeEventListener('pipeline:approve', handleApprove);
-  }, []);
-
-  // 监听拒绝事件 - 回退动画
-  useEffect(() => {
-    const handleReject = () => {
-      setAnimationState('rollback');
-      setTimeout(() => setAnimationState('normal'), 3000);
-    };
-    document.addEventListener('pipeline:reject', handleReject);
-    return () => document.removeEventListener('pipeline:reject', handleReject);
-  }, []);
-
-  // 手动触发批准动画
-  const handleApproveAnimation = useCallback(() => {
-    setAnimationState('fast');
-    setTimeout(() => setAnimationState('normal'), 3000);
-  }, []);
-
-  // 手动触发拒绝动画
-  const handleRejectAnimation = useCallback(() => {
-    setAnimationState('rollback');
-    setTimeout(() => setAnimationState('normal'), 3000);
-  }, []);
+  }, [handleApproveAnimation, handleRejectAnimation]);
 
   return {
     nodes,

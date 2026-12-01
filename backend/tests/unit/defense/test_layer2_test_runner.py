@@ -290,6 +290,12 @@ def test_defense_pass():
     assert True
 """)
 
+                regression = defense_dir.parent / "test_regression.py"
+                generated = defense_dir.parent.parent / "ai_generated"
+                generated.mkdir()
+                regression.write_text("def test_regression():\n    assert True\n")
+                (generated / "test_generated.py").write_text("def test_generated():\n    assert True\n")
+
                 # 运行分层测试
                 result = await LayeredTestRunner.run(
                     workspace_path=tmpdir,
@@ -299,8 +305,7 @@ def test_defense_pass():
 
                 # 验证防御性测试层通过
                 assert result.all_passed is True
-                assert len(result.layers) >= 1
-                assert result.layers[0].layer == "defense"
+                assert [layer.layer for layer in result.layers] == ["defense", "regression", "new_tests"]
 
         asyncio.run(run_test())
 

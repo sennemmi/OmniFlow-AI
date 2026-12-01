@@ -42,7 +42,8 @@ async def run_syntax_fix_loop(
         修复后的文件字典 {file_path: content}
     """
     from app.service.code_validation_service import code_validation_service
-    from app.utils.file_operation_utils import build_fix_instruction_with_context
+    from app.utils.file_operation_utils import build_fix_instruction_with_context, replace_unique
+    from app.service.sandbox_workspace import content_hash
 
     fixed_files = {}
 
@@ -168,45 +169,24 @@ async def run_syntax_fix_loop(
 
         # 应用修复
         for fc in fix_files:
-            fp = fc.get("file_path", "").replace("backend/", "").replace("backend\\", "")
+            fp = _normalize_error_path(fc.get("file_path", ""))
+            if fp not in error_files:
+                continue
             change_type = fc.get("change_type")
-            search_block = fc.get("search_block", "")
-            replace_block = fc.get("replace_block", "")
-            content = fc.get("content", "")
-
-            if force_full_file and change_type != "add":
+            search_block = fc.get("search_block")
+            current_content = error_files[fp]
+            if change_type == "modify" and search_block and not force_full_file:
+                new_content = replace_unique(current_content, search_block, fc.get("replace_block", ""))
+            elif change_type == "add" or (change_type == "modify" and not force_full_file):
+                new_content = fc.get("content")
+            else:
+                continue
+            if not isinstance(new_content, str) or new_content == current_content:
                 continue
 
-            current_content = error_files.get(fp, "")
-            new_content = None
-
-            if change_type == "modify" and search_block and current_content:
-                new_content = current_content.replace(search_block, replace_block, 1)
-
-                # 【修复】检测 search_block 是否匹配成功
-                if new_content == current_content:
-                    logger.warning(f"search_block 未匹配到内容: {fp}，尝试使用全量替换")
-                    # 降级策略1：如果提供了 content，使用全量替换
-                    if content and content != current_content:
-                        new_content = content
-                    # 降级策略2：检查 replace_block 是否像完整文件
-                    elif _looks_like_complete_file(replace_block):
-                        logger.info(f"使用 replace_block 作为完整文件内容: {fp}")
-                        new_content = replace_block
-                    else:
-                        logger.warning(f"未提供有效的全量替换内容，跳过: {fp}")
-                        continue
-            elif content:
-                new_content = content
-
-            if not new_content:
-                logger.warning(f"没有生成有效内容: {fp}")
-                # 【关键修复】当没有生成有效内容时，记录为修复失败
-                # 但不立即退出，让后续的统一错误检查来处理
-                continue
-
-            # 【关键修复1】将修复后的内容写入沙箱，并检查返回值
-            write_result = await file_service.write_file(fp, new_content)
+            write_result = await file_service.write_file(
+                fp, new_content, expected_hash=content_hash(current_content)
+            )
             if not write_result.get("success"):
                 logger.error(f"写入沙箱失败: {fp} - {write_result.get('error')}")
                 continue
@@ -221,8 +201,7 @@ async def run_syntax_fix_loop(
             if actual_content != new_content:
                 logger.error(f"写入验证失败: {fp} - 内容不匹配")
                 logger.debug(f"期望长度: {len(new_content)}, 实际长度: {len(actual_content)}")
-                # 使用实际内容继续
-                new_content = actual_content
+                continue
 
             # 【关键修复3】使用沙箱内语法检查（避免宿主机编码问题）
             check_result = await code_validation_service.check_syntax_in_sandbox(
@@ -232,7 +211,9 @@ async def run_syntax_fix_loop(
             )
 
             # 更新内存中的文件内容（使用回读后的实际内容）
-            _update_files_to_check(files_to_check, fp, new_content)
+            for index, (check_path, _) in enumerate(files_to_check):
+                if _normalize_error_path(check_path) == fp:
+                    files_to_check[index] = (check_path, new_content)
 
             if not check_result:
                 fixed_files[fp] = new_content
@@ -334,12 +315,13 @@ async def run_test_import_fix_loop(
             logger.warning("TesterAgent 未生成修复后的测试文件")
             continue
 
-        # 写入修复后的文件
-        for tf in fixed_test_files:
-            fp = tf.get("file_path", "")
-            content = tf.get("content", "")
-            if content:
-                await file_service.write_file(fp, content)
+        from app.utils.file_operation_utils import write_generated_tests
+
+        try:
+            fixed_test_files = await write_generated_tests(fixed_test_files, file_service)
+        except ValueError as exc:
+            logger.warning("Test repair could not be written: %s", exc)
+            continue
 
         # 重新验证
         remaining_errors = await validation_service.validate_test_imports(
@@ -426,12 +408,13 @@ async def run_test_syntax_fix_loop(
             logger.warning("TesterAgent 未生成修复后的测试文件")
             continue
 
-        # 写入修复后的文件
-        for tf in fixed_test_files:
-            fp = tf.get("file_path", "")
-            content = tf.get("content", "")
-            if content:
-                await file_service.write_file(fp, content)
+        from app.utils.file_operation_utils import write_generated_tests
+
+        try:
+            fixed_test_files = await write_generated_tests(fixed_test_files, file_service)
+        except ValueError as exc:
+            logger.warning("Test repair could not be written: %s", exc)
+            continue
 
         # 重新验证语法
         remaining_errors = await validation_service.check_syntax_with_py_compile(
@@ -457,37 +440,6 @@ def _extract_files_from_output(output: Any) -> List[Dict]:
     elif isinstance(output, dict):
         return output.get("files", [])
     return []
-
-
-def _looks_like_complete_file(code: str) -> bool:
-    """
-    简单判断一个代码块是否像是完整的 Python 文件（包含导入或函数定义）
-    
-    用于 search_block 匹配失败时的回退策略
-    """
-    if not code or not isinstance(code, str):
-        return False
-    
-    lines = code.strip().splitlines()
-    if len(lines) < 2:
-        return False
-    
-    # 检查是否包含 import 或 def 或 class 关键字
-    has_import = any(
-        line.lstrip().startswith('import ') or line.lstrip().startswith('from ')
-        for line in lines
-    )
-    has_def = any('def ' in line or 'class ' in line for line in lines)
-    
-    return has_import or has_def
-
-
-def _update_files_to_check(files_to_check: List[Tuple[str, str]], file_path: str, new_content: str):
-    """更新 files_to_check 中的文件内容"""
-    for i, (check_fp, _) in enumerate(files_to_check):
-        if check_fp == file_path:
-            files_to_check[i] = (file_path, new_content)
-            break
 
 
 async def _check_remaining_syntax_errors(
@@ -521,7 +473,7 @@ async def _check_remaining_syntax_errors(
             
         check_content = read_result.content
         
-        if check_content:
+        if check_content is not None:
             # 使用沙箱内语法检查
             check_result = await code_validation_service.check_syntax_in_sandbox(
                 file_path=fp,

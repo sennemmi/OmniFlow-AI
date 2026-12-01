@@ -2,6 +2,8 @@ import '@testing-library/jest-dom';
 import { vi, beforeAll, afterEach, afterAll } from 'vitest';
 import { server } from '../mocks/server';
 
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
 // 启动 MSW
 beforeAll(() => server.listen({ onUnhandledRequest: 'error' }));
 afterEach(() => server.resetHandlers());
@@ -9,17 +11,19 @@ afterAll(() => server.close());
 
 // Mock Monaco Editor
 vi.mock('@monaco-editor/react', () => ({
-  default: function MonacoEditor({ value: _value }: { value: string }) {
+  default: function MonacoEditor() {
     return null;
   },
-  Editor: function Editor({ value: _value }: { value: string }) {
+  DiffEditor: function DiffEditor() { return null; },
+  Editor: function Editor() {
     return null;
   },
 }));
 
 // Mock React Flow
 vi.mock('@xyflow/react', () => ({
-  ReactFlow: function ReactFlow({ children: _children }: { children: React.ReactNode }) {
+  Position: { Right: 'right', Left: 'left' },
+  ReactFlow: function ReactFlow() {
     return null;
   },
   Background: function Background() {

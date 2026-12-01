@@ -17,7 +17,6 @@ import {
   LayoutGrid,
   List,
   Trash2,
-  Edit3,
   Pause,
 } from 'lucide-react';
 import { apiGet, apiDelete } from '@utils/axios';
@@ -32,6 +31,51 @@ import type { PipelineListItem, PipelineListResponse } from '@types';
 type ViewMode = 'list' | 'grid';
 type SortField = 'created_at' | 'status' | 'description';
 type SortOrder = 'asc' | 'desc';
+
+const EMPTY_PIPELINES: PipelineListItem[] = [];
+  // 状态配置
+const pipelineStatusConfig = {
+    running: {
+      icon: Play,
+      label: '运行中',
+      color: 'text-blue-600',
+      bgColor: 'bg-blue-50',
+      borderColor: 'border-blue-200',
+      dotColor: 'bg-blue-500',
+    },
+    success: {
+      icon: CheckCircle2,
+      label: '成功',
+      color: 'text-emerald-600',
+      bgColor: 'bg-emerald-50',
+      borderColor: 'border-emerald-200',
+      dotColor: 'bg-emerald-500',
+    },
+    failed: {
+      icon: XCircle,
+      label: '失败',
+      color: 'text-red-600',
+      bgColor: 'bg-red-50',
+      borderColor: 'border-red-200',
+      dotColor: 'bg-red-500',
+    },
+    paused: {
+      icon: Pause,
+      label: '暂停',
+      color: 'text-amber-600',
+      bgColor: 'bg-amber-50',
+      borderColor: 'border-amber-200',
+      dotColor: 'bg-amber-500',
+    },
+    pending: {
+      icon: Clock,
+      label: '等待中',
+      color: 'text-slate-600',
+      bgColor: 'bg-slate-50',
+      borderColor: 'border-slate-200',
+      dotColor: 'bg-slate-400',
+    },
+  };
 
 export function Pipelines() {
   const navigate = useNavigate();
@@ -64,47 +108,19 @@ export function Pipelines() {
 
     setDeletingId(id);
     try {
-      console.log(`[DEBUG] 开始删除 Pipeline ${id}`);
-      const response = await apiDelete(`/pipeline/${id}`);
-      console.log(`[DEBUG] 删除响应:`, response);
-      
-      if (response.success) {
-        addToast({ message: `流水线 #${id} 已删除`, type: 'success' });
-        
-        // 【关键修复】使用乐观更新，立即从缓存中移除该 Pipeline
-        const currentData = queryClient.getQueryData(['pipelines']);
-        console.log(`[DEBUG] 当前缓存数据:`, currentData);
-        
-        queryClient.setQueryData(['pipelines'], (oldData: PipelineListResponse | undefined) => {
-          console.log(`[DEBUG] setQueryData 回调, oldData:`, oldData);
-          if (!oldData) return oldData;
-          const newData = {
-            ...oldData,
-            pipelines: oldData.pipelines.filter((p) => {
-              console.log(`[DEBUG] 比较 p.id=${p.id} (${typeof p.id}) vs id=${id} (${typeof id}), 结果:`, p.id !== id);
-              return p.id !== id;
-            }),
-          };
-          console.log(`[DEBUG] 新数据:`, newData);
-          return newData;
-        });
-        
-        // 验证更新后的数据
-        const updatedData = queryClient.getQueryData(['pipelines']);
-        console.log(`[DEBUG] 更新后的缓存数据:`, updatedData);
-        
-        // 从选中项中移除
-        setSelectedItems((prev) => {
-          const newSet = new Set(prev);
-          newSet.delete(String(id));
-          return newSet;
-        });
-        
-        // 后台重新获取最新数据
-        queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-      } else {
-        addToast({ message: response.error || '删除失败', type: 'error' });
-      }
+      await apiDelete('/pipeline/' + id);
+      addToast({ message: '流水线 #' + id + ' 已删除', type: 'success' });
+      queryClient.setQueryData<PipelineListResponse>(['pipelines'], oldData => oldData && ({
+        ...oldData,
+        total: Math.max(0, oldData.total - 1),
+        pipelines: oldData.pipelines.filter(item => item.id !== id),
+      }));
+      setSelectedItems(previous => {
+        const next = new Set(previous);
+        next.delete(String(id));
+        return next;
+      });
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
     } catch (error) {
       console.error(`[DEBUG] 删除失败:`, error);
       addToast({ message: '删除请求失败', type: 'error' });
@@ -113,7 +129,7 @@ export function Pipelines() {
     }
   };
 
-  const pipelines = pipelinesData?.pipelines || [];
+  const pipelines = pipelinesData?.pipelines ?? EMPTY_PIPELINES;
 
   // 过滤和排序
   const filteredPipelines = useMemo(() => {
@@ -194,49 +210,7 @@ export function Pipelines() {
     }
   };
 
-  // 状态配置
-  const statusConfig = {
-    running: {
-      icon: Play,
-      label: '运行中',
-      color: 'text-blue-600',
-      bgColor: 'bg-blue-50',
-      borderColor: 'border-blue-200',
-      dotColor: 'bg-blue-500',
-    },
-    success: {
-      icon: CheckCircle2,
-      label: '成功',
-      color: 'text-emerald-600',
-      bgColor: 'bg-emerald-50',
-      borderColor: 'border-emerald-200',
-      dotColor: 'bg-emerald-500',
-    },
-    failed: {
-      icon: XCircle,
-      label: '失败',
-      color: 'text-red-600',
-      bgColor: 'bg-red-50',
-      borderColor: 'border-red-200',
-      dotColor: 'bg-red-500',
-    },
-    paused: {
-      icon: Pause,
-      label: '暂停',
-      color: 'text-amber-600',
-      bgColor: 'bg-amber-50',
-      borderColor: 'border-amber-200',
-      dotColor: 'bg-amber-500',
-    },
-    pending: {
-      icon: Clock,
-      label: '等待中',
-      color: 'text-slate-600',
-      bgColor: 'bg-slate-50',
-      borderColor: 'border-slate-200',
-      dotColor: 'bg-slate-400',
-    },
-  };
+
 
   return (
     <div className="h-full flex flex-col">
@@ -391,7 +365,7 @@ export function Pipelines() {
             onSort={toggleSort}
             sortField={sortField}
             sortOrder={sortOrder}
-            statusConfig={statusConfig}
+            statusConfig={pipelineStatusConfig}
             onNavigate={navigate}
             onDelete={handleDelete}
             deletingId={deletingId}
@@ -399,7 +373,7 @@ export function Pipelines() {
         ) : (
           <GridView
             pipelines={filteredPipelines}
-            statusConfig={statusConfig}
+            statusConfig={pipelineStatusConfig}
             onNavigate={navigate}
             onDelete={handleDelete}
             deletingId={deletingId}
@@ -492,7 +466,7 @@ interface ListViewProps {
   onSort: (field: SortField) => void;
   sortField: SortField;
   sortOrder: SortOrder;
-  statusConfig: Record<string, any>;
+  statusConfig: typeof pipelineStatusConfig;
   onNavigate: (path: string) => void;
   onDelete: (id: number, e?: React.MouseEvent) => void;
   deletingId: number | null;
@@ -513,24 +487,14 @@ function ListView({
 }: ListViewProps) {
   const allSelected = selectedItems.size === pipelines.length && pipelines.length > 0;
 
-  const SortHeader = ({
-    field,
-    children,
-    className = '',
-  }: {
-    field: SortField;
-    children: React.ReactNode;
-    className?: string;
-  }) => (
+  const renderSortHeader = (field: SortField, label: string) => (
     <button
       onClick={() => onSort(field)}
-      className={`flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-700 uppercase tracking-wider ${className}`}
+      className="flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-700 uppercase tracking-wider"
     >
-      {children}
+      {label}
       {sortField === field && (
-        <ChevronDown
-          className={`w-3 h-3 transition-transform ${sortOrder === 'asc' ? 'rotate-180' : ''}`}
-        />
+        <ChevronDown className={'w-3 h-3 transition-transform ' + (sortOrder === 'asc' ? 'rotate-180' : '')} />
       )}
     </button>
   );
@@ -548,14 +512,14 @@ function ListView({
           />
         </div>
         <div className="flex-1">
-          <SortHeader field="description">流水线信息</SortHeader>
+          {renderSortHeader('description', '流水线信息')}
         </div>
         <div className="w-28">
-          <SortHeader field="status">状态</SortHeader>
+          {renderSortHeader('status', '状态')}
         </div>
         <div className="w-32 text-xs font-medium text-slate-500 uppercase tracking-wider">当前阶段</div>
         <div className="w-36">
-          <SortHeader field="created_at">创建时间</SortHeader>
+          {renderSortHeader('created_at', '创建时间')}
         </div>
         <div className="w-28 text-xs font-medium text-slate-500 uppercase tracking-wider text-right">
           操作
@@ -668,7 +632,7 @@ function ListView({
 // 网格视图
 interface GridViewProps {
   pipelines: PipelineListItem[];
-  statusConfig: Record<string, any>;
+  statusConfig: typeof pipelineStatusConfig;
   onNavigate: (path: string) => void;
 }
 

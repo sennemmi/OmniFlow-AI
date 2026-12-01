@@ -60,10 +60,6 @@ class CodeGenerationService:
         "token limit exceeded",
     ]
 
-    def __init__(self):
-        self.total_input_tokens = 0
-        self.total_output_tokens = 0
-
     def _is_fatal_error(self, error_msg: str) -> bool:
         """判断是否是不可重试的致命错误"""
         if not error_msg:
@@ -81,6 +77,7 @@ class CodeGenerationService:
         debugger: Optional[Any] = None,
         enable_linting: bool = True,
         enable_contract_check: bool = True,
+        error_context: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         统一的代码生成与修复入口
@@ -110,12 +107,25 @@ class CodeGenerationService:
             }
         """
         start_time = time.time()
-        self.total_input_tokens = 0
-        self.total_output_tokens = 0
+        from app.utils.file_operation_utils import read_workspace_files
+
+        file_service = file_service or SandboxFileService(pipeline_id or 0)
+        written_paths = {}
+        total_input_tokens = 0
+        total_output_tokens = 0
+
+        def build_result(**kwargs):
+            return self._build_result(
+                **kwargs, input_tokens=total_input_tokens, output_tokens=total_output_tokens
+            )
         attempt = 0
         fix_history = []
         last_code_output = None
-        current_error_context = None
+        current_error_context = error_context
+
+        async def read_written_files():
+            files = await read_workspace_files(written_paths, file_service)
+            return [{**written_paths[file["file_path"]], **file} for file in files]
 
         async def log(level: str, message: str):
             if log_callback:
@@ -144,8 +154,8 @@ class CodeGenerationService:
                 debugger=debugger,
             )
 
-            self.total_input_tokens += code_result.get("input_tokens", 0) or 0
-            self.total_output_tokens += code_result.get("output_tokens", 0) or 0
+            total_input_tokens += code_result.get("input_tokens", 0) or 0
+            total_output_tokens += code_result.get("output_tokens", 0) or 0
 
             # 处理生成失败
             if not code_result.get("success"):
@@ -154,7 +164,7 @@ class CodeGenerationService:
                 # 致命错误，直接返回
                 if self._is_fatal_error(error_msg):
                     await log("error", f"❌ 致命错误，中止重试: {error_msg}")
-                    return self._build_result(
+                    return build_result(
                         success=False,
                         error=f"Context limit exceeded: {error_msg}",
                         attempt=attempt,
@@ -174,11 +184,11 @@ class CodeGenerationService:
                     )
                     if retry_result:
                         code_result = retry_result
-                        self.total_input_tokens += retry_result.get("input_tokens", 0) or 0
-                        self.total_output_tokens += retry_result.get("output_tokens", 0) or 0
+                        total_input_tokens += retry_result.get("input_tokens", 0) or 0
+                        total_output_tokens += retry_result.get("output_tokens", 0) or 0
                         fix_history.append({"type": "key_mismatch_retry", "success": True})
                     else:
-                        return self._build_result(
+                        return build_result(
                             success=False,
                             error="Key mismatch retry failed",
                             attempt=attempt,
@@ -197,11 +207,11 @@ class CodeGenerationService:
                     )
                     if retry_result:
                         code_result = retry_result
-                        self.total_input_tokens += retry_result.get("input_tokens", 0) or 0
-                        self.total_output_tokens += retry_result.get("output_tokens", 0) or 0
+                        total_input_tokens += retry_result.get("input_tokens", 0) or 0
+                        total_output_tokens += retry_result.get("output_tokens", 0) or 0
                         fix_history.append({"type": "missing_symbols_retry", "success": True})
                     else:
-                        return self._build_result(
+                        return build_result(
                             success=False,
                             error="Missing symbols retry failed",
                             attempt=attempt,
@@ -210,7 +220,7 @@ class CodeGenerationService:
 
                 else:
                     # 其他错误
-                    return self._build_result(
+                    return build_result(
                         success=False,
                         error=f"Code generation failed: {error_msg}",
                         attempt=attempt,
@@ -222,7 +232,7 @@ class CodeGenerationService:
             all_files = code_output.get("files", [])
 
             if not all_files:
-                return self._build_result(
+                return build_result(
                     success=False,
                     error="No files generated by CoderAgent",
                     attempt=attempt,
@@ -234,21 +244,17 @@ class CodeGenerationService:
             if fix_report:
                 await log("warning", f"📝 自动修正了 {len(fix_report)} 个文件的 import 路径")
 
-            # 路径防御
-            for f in all_files:
-                p = f.get("file_path", "")
-                p = p.lstrip("/")
-                if p and not p.startswith("backend/"):
-                    f["file_path"] = f"backend/{p}"
-
-            # 4. 文件写入
+            written = []
             write_success, write_errors = await self._write_files(
                 files=all_files,
                 workspace_path=workspace_path,
                 pipeline_id=pipeline_id,
                 file_service=file_service,
-                design_output=design_output,
+                debugger=debugger,
+                written_files=written,
             )
+            for file in written:
+                written_paths.setdefault(file["file_path"], file)
 
             if not write_success:
                 await log("error", f"❌ 文件写入失败: {write_errors}")
@@ -257,6 +263,7 @@ class CodeGenerationService:
                 fix_history.append({"type": "write_retry", "success": False, "error": write_errors})
                 continue
 
+            all_files = await read_written_files()
             await log("info", f"✅ 文件写入成功 ({len(all_files)} 个文件)")
 
             # 5. Linting 检查
@@ -280,31 +287,14 @@ class CodeGenerationService:
             if syntax_errors:
                 await log("warning", f"⚠️ 发现 {len(syntax_errors)} 个语法错误，启动修复...")
 
-                # 【与原始 E2E 完全一致】从沙箱读取错误文件的内容
-                error_files_with_content = []
-                for err in syntax_errors:
-                    fp = err.get("file", "")
-                    if fp and file_service:
-                        read_res = await file_service.read_file(fp)
-                        if read_res.exists:
-                            error_files_with_content.append((fp, read_res.content))
-                        else:
-                            error_files_with_content.append((fp, ""))
-                    elif fp:
-                        # 如果没有 file_service，从 all_files 中获取内容
-                        for f in all_files:
-                            if f.get("file_path") == fp:
-                                error_files_with_content.append((fp, f.get("content", "")))
-                                break
-
-                # 【与原始 E2E 完全一致】调用 run_syntax_fix_loop 修复语法错误
-                # 【修复】SandboxFileService 只需 pipeline_id 参数
-                fixed_files = await run_syntax_fix_loop(
+                by_path = {file["file_path"]: file["content"] for file in all_files}
+                error_files_with_content = [
+                    (err["file"], by_path[err["file"]]) for err in syntax_errors if err["file"] in by_path
+                ]
+                await run_syntax_fix_loop(
                     syntax_errors=syntax_errors,
                     files_to_check=error_files_with_content,
-                    file_service=file_service or SandboxFileService(
-                        pipeline_id=pipeline_id or 0
-                    ),
+                    file_service=file_service,
                     design_output={**design_output, "pipeline_id": pipeline_id},
                     max_retries=self.MAX_FIX_RETRIES,
                     debugger=debugger,
@@ -312,24 +302,13 @@ class CodeGenerationService:
                     pipeline_id=pipeline_id,
                 )
 
-                # 【与原始 E2E 完全一致】重新验证语法错误是否已修复
-                # 从沙箱读取修复后的文件内容进行验证
-                fixed_files_with_content = []
-                for err in syntax_errors:
-                    fp = err.get("file", "")
-                    if fp and file_service:
-                        read_res = await file_service.read_file(fp)
-                        if read_res.exists:
-                            fixed_files_with_content.append({
-                                "file_path": fp,
-                                "content": read_res.content
-                            })
-                remaining_syntax_errors = await self._validate_code_syntax(fixed_files_with_content, pipeline_id, file_service)
+                all_files = await read_written_files()
+                remaining_syntax_errors = await self._validate_code_syntax(all_files, pipeline_id, file_service)
                 if remaining_syntax_errors:
                     await log("error", f"❌ 修复后仍有 {len(remaining_syntax_errors)} 个语法错误")
                     for err in remaining_syntax_errors:
                         await log("error", f"   - {err.get('file', 'unknown')}: {err.get('error', 'unknown error')}")
-                    return self._build_result(
+                    return build_result(
                         success=False,
                         error="语法错误自动修复失败",
                         attempt=attempt,
@@ -337,6 +316,7 @@ class CodeGenerationService:
                         fix_history=fix_history + [{"type": "syntax_fix", "success": False, "errors": remaining_syntax_errors}],
                     )
 
+                fix_history.append({"type": "syntax_fix", "success": True})
                 await log("success", "✅ 语法错误修复成功")
 
             await log("success", "✅ 语法验证通过")
@@ -363,16 +343,12 @@ class CodeGenerationService:
 
                 await log("success", "✅ 契约检查通过")
 
-            # 8. 同步到沙箱（如果提供了 file_service）
-            if file_service:
-                await self._sync_files_to_sandbox(all_files, pipeline_id, file_service)
-
             # 所有检查通过
             await log("success", "🎉 代码生成与验证全部通过！")
 
-            return self._build_result(
+            return build_result(
                 success=True,
-                output=code_output,
+                output={**code_output, "files": all_files},
                 files=all_files,
                 attempt=attempt,
                 start_time=start_time,
@@ -382,7 +358,7 @@ class CodeGenerationService:
         # 达到最大重试次数
         await log("error", f"🚨 达到最大重试次数 ({self.MAX_FIX_RETRIES})")
 
-        return self._build_result(
+        return build_result(
             success=False,
             error=f"Auto-fix reached max retries ({self.MAX_FIX_RETRIES})",
             output=last_code_output,
@@ -613,13 +589,16 @@ class CodeGenerationService:
         pipeline_id: Optional[int],
         file_service: Optional[SandboxFileService] = None,
         design_output: Optional[Dict[str, Any]] = None,
+        debugger: Optional[Any] = None,
+        written_files: Optional[List[Dict]] = None,
     ) -> tuple[bool, str]:
         """写入文件到工作区
 
         使用 merge_and_write_files 逻辑，支持 add/modify/重试机制
         与原有 E2E 脚本完全一致
         """
-        from app.utils.file_operation_utils import merge_and_write_files, normalize_file_path
+        from app.utils.file_operation_utils import merge_and_write_files, replace_unique
+        from app.service.sandbox_workspace import GENERATED_TESTS, workspace_path
         from app.utils.agent_instruction_utils import build_search_block_retry_instruction
         from app.agents.coder import coder_agent
 
@@ -631,6 +610,11 @@ class CodeGenerationService:
                 file_service = SandboxFileService(
                     pipeline_id=pipeline_id or 0
                 )
+
+            for file in files:
+                path = workspace_path(file.get("file_path", ""), backend_relative=True)
+                if path.startswith(f"{GENERATED_TESTS}/"):
+                    return False, f"Generated tests belong to the Tester stage: {path}"
 
             # 创建重试回调函数（与 E2E 脚本完全一致）
             async def retry_callback(file_path, search_block, replace_block, current_content):
@@ -656,8 +640,8 @@ class CodeGenerationService:
                     retry_result = await coder_agent.generate_code(**retry_input)
 
                     # 保存调试信息
-                    if self.debugger:
-                        self.debugger.save_agent_io(
+                    if debugger:
+                        debugger.save_agent_io(
                             agent_name="CoderAgent",
                             stage="search_block_retry",
                             input_data=retry_input,
@@ -674,17 +658,17 @@ class CodeGenerationService:
                         retry_files = retry_output.get("files", [])
 
                         for rfc in retry_files:
-                            rfp = normalize_file_path(rfc.get("file_path", ""))
+                            rfp = workspace_path(rfc.get("file_path", ""), backend_relative=True)
                             if rfp == file_path:
                                 r_search = rfc.get("search_block", "")
                                 r_replace = rfc.get("replace_block", "")
                                 r_content = rfc.get("content", "")
 
-                                if r_search and r_search in current_content:
-                                    new_content = current_content.replace(r_search, r_replace, 1)
+                                new_content = replace_unique(current_content, r_search, r_replace)
+                                if new_content is not None:
                                     logger.info(f"  ✅ modify(重试成功): {file_path}")
                                     return True, new_content
-                                elif r_content:
+                                elif not r_search and isinstance(r_content, str) and r_content:
                                     logger.info(f"  ✅ modify(重试-完整覆盖): {file_path}")
                                     return True, r_content
                                 else:
@@ -694,7 +678,9 @@ class CodeGenerationService:
                 return False, current_content
 
             # 使用 merge_and_write_files 写入文件（与 E2E 脚本完全一致）
-            written_count, failed_changes = await merge_and_write_files(files, file_service, retry_callback)
+            written_count, failed_changes = await merge_and_write_files(
+                files, file_service, retry_callback, written_files=written_files
+            )
 
             if failed_changes:
                 error_msg = "\n".join(failed_changes)
@@ -776,29 +762,6 @@ class CodeGenerationService:
             for err in errors
         ]
 
-    async def _sync_files_to_sandbox(
-        self,
-        files: List[Dict[str, Any]],
-        pipeline_id: Optional[int],
-        file_service: SandboxFileService,
-    ) -> None:
-        """同步文件到沙箱"""
-        from app.service.sandbox_manager import sandbox_manager
-
-        for file_change in files:
-            file_path = file_change.get("file_path", "")
-            content = file_change.get("content", "")
-
-            if file_path and content:
-                try:
-                    await sandbox_manager.write_file(
-                        pipeline_id=pipeline_id,
-                        path=file_path,
-                        content=content,
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to sync file to sandbox: {file_path}: {e}")
-
     def _build_result(
         self,
         success: bool,
@@ -809,6 +772,8 @@ class CodeGenerationService:
         error: Optional[str] = None,
         fix_history: Optional[List[Dict]] = None,
         fatal_error: bool = False,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
     ) -> Dict[str, Any]:
         """构建统一的结果格式"""
         return {
@@ -816,8 +781,8 @@ class CodeGenerationService:
             "output": output or {},
             "files": files or [],
             "attempt": attempt,
-            "input_tokens": self.total_input_tokens,
-            "output_tokens": self.total_output_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
             "duration_ms": int((time.time() - start_time) * 1000),
             "error": error,
             "fix_history": fix_history or [],

@@ -85,34 +85,6 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
         super().__init__(agent_name="RepairerAgentWithTools")
         self.state: Optional[RepairerState] = None
 
-    def _get_agent_tools(self, project_path: str, pipeline_id: int = 0):
-        """
-        强制使用 repairer 角色获取工具列表
-
-        【关键】直接调用父类方法但强制 agent_role="repairer"，
-        确保 run_tests / install_dependency 始终可用，不依赖名称推断。
-        """
-        from app.agents.tools import get_agent_tools
-
-        agent_role = "repairer"
-
-        if (self._agent_tools is None or
-            self._agent_tools.project_path != project_path or
-            self._agent_tools._pipeline_id != pipeline_id or
-            self._agent_tools._agent_role != agent_role):
-            self._agent_tools = get_agent_tools(
-                project_path,
-                file_service=self._file_service,
-                pipeline_id=pipeline_id,
-                agent_role=agent_role
-            )
-            logger.info(
-                f"[RepairerAgentWithTools] AgentTools 已创建/重建, "
-                f"agent_role={agent_role!r}, "
-                f"pipeline_id={pipeline_id}"
-            )
-        return self._agent_tools
-
     @property
     def system_prompt(self) -> str:
         return """你是 OmniFlowAI 的代码修复专家（增强版）。你的任务是根据测试失败日志修复代码。
@@ -411,90 +383,9 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
         logger.info(f"[RepairerAgent] 运行测试: {test_path}")
         print(f"\n[RepairerAgent] 🧪 运行测试: {test_path}")
 
-        try:
-            # 在沙箱中运行测试
-            exec_result = await sandbox_manager.exec(
-                pipeline_id,
-                f"cd /workspace && PYTHONPATH=/workspace/backend python -m pytest {test_path} -v --tb=short --color=no 2>&1",
-                timeout=120
-            )
+        from app.utils.test_execution import run_pytest_in_sandbox
 
-            logs = exec_result.stdout + "\n" + exec_result.stderr
-            success = exec_result.exit_code == 0
-
-            # 提取失败的测试
-            import re
-            failed_tests = re.findall(r'FAILED\s+(\S+)', logs)
-            
-            # 【调试】提取收集到的测试数量
-            collected_match = re.search(r'collected\s+(\d+)\s+item', logs)
-            collected_count = int(collected_match.group(1)) if collected_match else 0
-            
-            # 【调试】提取错误类型
-            errors_match = re.search(r'(\d+)\s+error', logs, re.IGNORECASE)
-            errors_count = int(errors_match.group(1)) if errors_match else 0
-            
-            # 【调试】提取 passed 数量
-            passed_match = re.search(r'(\d+)\s+passed', logs, re.IGNORECASE)
-            passed_count = int(passed_match.group(1)) if passed_match else 0
-
-            # 【调试】打印详细统计
-            print(f"[RepairerAgent] 📊 测试统计:")
-            print(f"  - 退出码: {exec_result.exit_code}")
-            print(f"  - 收集到: {collected_count} 个测试")
-            print(f"  - 通过: {passed_count} 个")
-            print(f"  - 失败: {len(failed_tests)} 个")
-            print(f"  - 错误: {errors_count} 个")
-            print(f"  - 成功: {success}")
-
-            # 提取错误摘要
-            error_summary = ""
-            if not success:
-                if failed_tests:
-                    # 有测试失败
-                    error_summary = self._extract_error_summary(logs)
-                    print(f"\n[RepairerAgent] ❌ 测试失败摘要:")
-                elif errors_count > 0:
-                    # 测试收集/导入错误
-                    error_summary = self._extract_error_summary(logs)
-                    print(f"\n[RepairerAgent] ❌ 测试收集错误（导入失败）:")
-                elif collected_count == 0:
-                    # 没有收集到任何测试
-                    error_summary = "没有收集到任何测试，可能是测试文件路径错误或文件为空"
-                    print(f"\n[RepairerAgent] ⚠️ 警告: {error_summary}")
-                else:
-                    # 其他原因导致失败
-                    error_summary = f"测试退出码非0，但未识别到失败原因。日志:\n{logs[:1000]}"
-                    print(f"\n[RepairerAgent] ❌ 未知错误:")
-                
-                print("-" * 60)
-                print(error_summary[:2000])
-                print("-" * 60)
-
-            logger.info(f"[RepairerAgent] 测试结果: success={success}, collected={collected_count}, passed={passed_count}, failed={len(failed_tests)}, errors={errors_count}")
-
-            return {
-                "success": success,
-                "exit_code": exec_result.exit_code,
-                "logs": logs[:3000],  # 增加日志长度限制
-                "failed_tests": failed_tests,
-                "collected_count": collected_count,
-                "passed_count": passed_count,
-                "errors_count": errors_count,
-                "error": None if success else f"测试失败: {len(failed_tests)} failed, {errors_count} errors, {passed_count} passed",
-                "error_summary": error_summary
-            }
-
-        except Exception as e:
-            logger.error(f"[RepairerAgent] 运行测试失败: {e}")
-            print(f"[RepairerAgent] ❌ 运行测试时发生异常: {e}")
-            return {
-                "success": False,
-                "error": str(e),
-                "logs": str(e),
-                "failed_tests": [],
-                "error_summary": f"运行测试时发生异常: {e}"
-            }
+        return await run_pytest_in_sandbox(pipeline_id, test_path)
 
     async def install_dependency_tool(self, package_name: str) -> Dict[str, Any]:
         """
@@ -519,11 +410,7 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
 
         try:
             # 在沙箱中安装依赖
-            exec_result = await sandbox_manager.exec(
-                pipeline_id,
-                f"pip install {package_name} --quiet 2>&1",
-                timeout=120
-            )
+            exec_result = await sandbox_manager.install_dependency(pipeline_id, package_name)
 
             logs = exec_result.stdout + "\n" + exec_result.stderr
             success = exec_result.exit_code == 0
@@ -675,10 +562,6 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
         Returns:
             Dict: 修复结果
         """
-        # 【关键修复】为 RepairerAgent 注入 SandboxFileService，确保工具调用使用沙箱模式
-        if file_service:
-            self.set_file_service(file_service)
-
         # 初始化状态
         self.state = RepairerState(
             fix_order=fix_order,
@@ -695,7 +578,6 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
         MAX_SAME_PACKAGE_INSTALLS = 3  # 同一依赖最多安装次数
 
         # 【修复3】记录上一轮写入的文件内容哈希，用于检测死循环
-        last_written_hashes = {}
         stagnation_count = 0  # 停滞计数器
 
         for round_num in range(max_rounds):
@@ -820,106 +702,20 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
 
             output = result.get("output", {})
             files_modified = output.get("files", [])
-            all_files_modified.extend(files_modified)
 
             # 写入修复到沙箱，并检测文件内容是否变化
-            current_written_hashes = {}
             files_actually_changed = False
 
             if file_service and files_modified:
-                for file_obj in files_modified:
-                    file_path = file_obj.get("file_path", "")
-                    search_block = file_obj.get("search_block", "")
-                    replace_block = file_obj.get("replace_block", "")
-                    # 【修复】获取完整内容（用于降级策略）
-                    full_content = file_obj.get("content", "")
+                from app.utils.file_operation_utils import merge_and_write_files
 
-                    clean_path = file_path.replace("backend/", "").replace("backend\\", "").lstrip("/")
-
-                    if search_block and replace_block:
-                        current_result = await file_service.read_file(clean_path)
-
-                        if current_result.exists and current_result.content:
-                            # 计算文件内容哈希
-                            import hashlib
-                            old_hash = hashlib.md5(current_result.content.encode()).hexdigest()
-                            new_content = current_result.content.replace(search_block, replace_block, 1)
-                            new_hash = hashlib.md5(new_content.encode()).hexdigest()
-
-                            current_written_hashes[clean_path] = new_hash
-
-                            # 检查文件是否实际发生变化
-                            if old_hash != new_hash:
-                                files_actually_changed = True
-                                write_result = await file_service.write_file(clean_path, new_content)
-                                # 【P3: 防御性测试保护】检查写入是否被拦截
-                                if not write_result.get("success") and write_result.get("blocked"):
-                                    error_msg = f"🚫 修复被拦截: {write_result.get('error')}"
-                                    logger.error(f"[RepairerAgent] {error_msg}")
-                                    print(f"[RepairerAgent] {error_msg}")
-                                    return {
-                                        "success": False,
-                                        "error": error_msg,
-                                        "output": {
-                                            "files": all_files_modified,
-                                            "summary": f"第 {round_num + 1} 轮修复被拦截：尝试修改 defense 目录文件",
-                                            "rounds": round_num + 1,
-                                            "blocked": True
-                                        }
-                                    }
-                                print(f"[RepairerAgent] 已修改: {clean_path}")
-                            else:
-                                print(f"[RepairerAgent] 警告: {clean_path} 内容未变化（search_block 可能不匹配）")
-                                # 【修复】降级策略：如果提供了完整内容，直接全量写入
-                                if full_content and full_content != current_result.content:
-                                    write_result = await file_service.write_file(clean_path, full_content)
-                                    # 【P3: 防御性测试保护】检查写入是否被拦截
-                                    if not write_result.get("success") and write_result.get("blocked"):
-                                        error_msg = f"🚫 修复被拦截: {write_result.get('error')}"
-                                        logger.error(f"[RepairerAgent] {error_msg}")
-                                        print(f"[RepairerAgent] {error_msg}")
-                                        return {
-                                            "success": False,
-                                            "error": error_msg,
-                                            "output": {
-                                                "files": all_files_modified,
-                                                "summary": f"第 {round_num + 1} 轮修复被拦截：尝试修改 defense 目录文件",
-                                                "rounds": round_num + 1,
-                                                "blocked": True
-                                            }
-                                        }
-                                    files_actually_changed = True
-                                    print(f"[RepairerAgent] 降级写入完整内容: {clean_path}")
-                                elif full_content:
-                                    print(f"[RepairerAgent] 完整内容与当前内容相同，跳过写入")
-                    elif file_obj.get("change_type") == "add" or not search_block:
-                        # 【新增】支持新增文件或全量覆盖
-                        new_content = full_content or replace_block
-                        if new_content:
-                            import hashlib
-                            current_result = await file_service.read_file(clean_path)
-                            if current_result.exists and current_result.content == new_content:
-                                print(f"[RepairerAgent] 警告: {clean_path} 内容未变化")
-                            else:
-                                write_result = await file_service.write_file(clean_path, new_content)
-                                # 【P3: 防御性测试保护】检查写入是否被拦截
-                                if not write_result.get("success") and write_result.get("blocked"):
-                                    error_msg = f"🚫 修复被拦截: {write_result.get('error')}"
-                                    logger.error(f"[RepairerAgent] {error_msg}")
-                                    print(f"[RepairerAgent] {error_msg}")
-                                    return {
-                                        "success": False,
-                                        "error": error_msg,
-                                        "output": {
-                                            "files": all_files_modified,
-                                            "summary": f"第 {round_num + 1} 轮修复被拦截：尝试修改 defense 目录文件",
-                                            "rounds": round_num + 1,
-                                            "blocked": True
-                                        }
-                                    }
-                                files_actually_changed = True
-                                current_written_hashes[clean_path] = hashlib.md5(new_content.encode()).hexdigest()
-                                print(f"[RepairerAgent] 已新建/全量覆盖: {clean_path}")
+                written = []
+                _, failures = await merge_and_write_files(files_modified, file_service, written_files=written)
+                all_files_modified.extend(written)
+                if failures:
+                    logger.warning("Repair writes failed: %s", failures)
+                    return {"success": False, "error": "; ".join(failures), "output": {"files": all_files_modified}}
+                files_actually_changed = any(file["old_hash"] != file["new_hash"] for file in written)
 
             # 【修复3】检测是否陷入死循环（文件内容未变化）
             if not files_actually_changed and files_modified:
@@ -927,8 +723,6 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
                 print(f"[RepairerAgent] 警告: 本轮修改未产生实际变化（停滞计数: {stagnation_count}）")
             else:
                 stagnation_count = 0  # 重置停滞计数器
-
-            last_written_hashes = current_written_hashes
 
             # 检查是否需要运行测试
             need_test = output.get("need_test", True)
@@ -1021,11 +815,12 @@ async def repair_code_with_tools(
             "error": "必须提供 target_files 参数"
         }
     
-    return await agent.execute_with_tools(
-        pipeline_id=pipeline_id,
-        stage_name="REPAIR",
-        fix_order=fix_order,
-        target_files=target_files,
-        file_service=file_service,
-        max_rounds=max_rounds
-    )
+    with agent.tool_context(file_service):
+        return await agent.execute_with_tools(
+            pipeline_id=pipeline_id,
+            stage_name="REPAIR",
+            fix_order=fix_order,
+            target_files=target_files,
+            file_service=file_service,
+            max_rounds=max_rounds
+        )

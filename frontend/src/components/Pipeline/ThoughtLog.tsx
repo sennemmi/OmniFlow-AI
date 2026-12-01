@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Terminal, Cpu, Search, FileCode, AlertTriangle, CheckCircle, Pause, Brain, RefreshCw, Activity, Server, Gauge } from 'lucide-react';
 
 // ============================================
@@ -15,7 +15,7 @@ interface LogEntry {
   details?: string;
   isThought?: boolean;
   source?: string;
-  extra?: Record<string, any>;
+  extra?: Record<string, unknown>;
 }
 
 interface ThoughtLogProps {
@@ -85,19 +85,6 @@ const typeColors = {
   metrics: 'text-orange-600',
 };
 
-const typeBgColors = {
-  info: 'bg-slate-50',
-  thinking: 'bg-blue-50',
-  action: 'bg-amber-50',
-  warning: 'bg-amber-50',
-  success: 'bg-emerald-50',
-  error: 'bg-red-50',
-  paused: 'bg-blue-50',
-  thought: 'bg-purple-50',
-  system: 'bg-cyan-50',
-  metrics: 'bg-orange-50',
-};
-
 const typeLabels = {
   info: 'INFO',
   thinking: 'THINK',
@@ -126,167 +113,120 @@ const RECONNECT_CONFIG = {
   backoffMultiplier: 2,
 };
 
-export function ThoughtLog({ pipelineId, stageId, status, isRunning: initialIsRunning = true }: ThoughtLogProps) {
+interface StreamLog {
+  seq?: number;
+  level: string;
+  msg: string;
+  stage: string;
+  source?: string;
+  is_thought?: boolean;
+  [key: string]: unknown;
+}
+
+// A new pipeline starts with its own cursor, logs and connection.
+export function ThoughtLog(props: ThoughtLogProps) {
+  return <PipelineLogStream key={props.pipelineId} {...props} />;
+}
+
+function PipelineLogStream({ pipelineId, stageId, status, isRunning: initialIsRunning = true }: ThoughtLogProps) {
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [isTyping, setIsTyping] = useState(false);
-  const [isRunning, setIsRunning] = useState(initialIsRunning);
-  const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'connected' | 'disconnected' | 'reconnecting'>('connecting');
+  const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'connected' | 'disconnected' | 'reconnecting' | 'complete'>('connecting');
+  const [attempt, setAttempt] = useState(0);
+  const [replayGap, setReplayGap] = useState(false);
   const [showSystemLogs, setShowSystemLogs] = useState(true);
   const [showMetrics, setShowMetrics] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const eventSourceRef = useRef<EventSource | null>(null);
-  const hasPausedRef = useRef(false);
-  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const reconnectDelayRef = useRef(RECONNECT_CONFIG.initialDelay);
-  const reconnectAttemptRef = useRef(0);
+  const cursorRef = useRef(0);
+  const reconnectRef = useRef<(() => void) | null>(null);
+  const terminal = status === 'success' || status === 'failed';
+  const isRunning = connectionStatus !== 'complete' && (status ? status === 'running' : initialIsRunning);
 
-  // Clear reconnect timeout
-  const clearReconnectTimeout = useCallback(() => {
-    if (reconnectTimeoutRef.current) {
-      clearTimeout(reconnectTimeoutRef.current);
-      reconnectTimeoutRef.current = null;
-    }
-  }, []);
-
-  // Establish SSE connection
-  const connectSSE = useCallback(() => {
+  useEffect(() => {
     if (!pipelineId) return;
+    let source: EventSource | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempts = 0;
 
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
+    function close() {
+      clearTimeout(timer);
+      source?.close();
+      source = null;
     }
 
-    if (status === 'success' || status === 'failed') {
-      setConnectionStatus('disconnected');
-      setIsRunning(false);
-      return;
+    function connect() {
+      close();
+      const query = cursorRef.current ? `?last_event_id=${cursorRef.current}` : '';
+      const stream = new EventSource(`${(import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '')}/pipeline/${encodeURIComponent(pipelineId)}/logs${query}`);
+      source = stream;
+
+      stream.onopen = () => {
+        if (source === stream) setConnectionStatus('connected');
+      };
+      stream.onmessage = (event) => {
+        if (source !== stream) return;
+        try {
+          const { seq, level, msg, stage, source: origin, is_thought, ts, ...extra } = JSON.parse(event.data) as StreamLog;
+          const id = event.lastEventId ? Number(event.lastEventId) : seq;
+          if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= cursorRef.current ||
+              (seq !== undefined && seq !== id) || typeof msg !== 'string') return;
+
+          const timestamp = new Date();
+          if (typeof ts === 'string' && /^\d{2}:\d{2}:\d{2}$/.test(ts)) {
+            const [hours, minutes, seconds] = ts.split(':').map(Number);
+            timestamp.setHours(hours, minutes, seconds, 0);
+          }
+          cursorRef.current = id;
+          attempts = 0;
+          setLogs(previous => [...previous, {
+            id: String(id), timestamp, type: levelToType(level), message: msg,
+            details: stageToLabel(stage), isThought: is_thought, source: origin || 'backend', extra,
+          }].slice(-500));
+        } catch (error) {
+          console.error('Failed to parse SSE message:', error);
+        }
+      };
+      stream.addEventListener('replay-gap', () => {
+        if (source === stream) setReplayGap(true);
+      });
+      stream.addEventListener('done', () => {
+        if (source !== stream) return;
+        close();
+        setConnectionStatus('complete');
+      });
+      stream.onerror = () => {
+        if (source !== stream) return;
+        close();
+        if (attempts >= RECONNECT_CONFIG.maxAttempts) {
+          setConnectionStatus('disconnected');
+          return;
+        }
+        attempts += 1;
+        setAttempt(attempts);
+        setConnectionStatus('reconnecting');
+        const delay = Math.min(
+          RECONNECT_CONFIG.initialDelay * RECONNECT_CONFIG.backoffMultiplier ** (attempts - 1),
+          RECONNECT_CONFIG.maxDelay,
+        );
+        timer = setTimeout(connect, delay);
+      };
     }
 
-    setConnectionStatus(reconnectAttemptRef.current > 0 ? 'reconnecting' : 'connecting');
-
-    const url = `/api/v1/pipeline/${pipelineId}/logs`;
-    const es = new EventSource(url);
-    eventSourceRef.current = es;
-
-    es.onopen = () => {
-      setConnectionStatus('connected');
-      reconnectAttemptRef.current = 0;
-      reconnectDelayRef.current = RECONNECT_CONFIG.initialDelay;
+    reconnectRef.current = () => {
+      attempts = 0;
+      connect();
     };
-
-    es.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data) as { 
-          ts: string; 
-          level: string; 
-          msg: string; 
-          stage: string; 
-          is_thought?: boolean;
-          source?: string;
-          [key: string]: any;
-        };
-
-        const entry: LogEntry = {
-          id: Date.now().toString() + Math.random().toString(36).substr(2, 9),
-          timestamp: new Date(),
-          type: levelToType(data.level),
-          message: data.msg,
-          details: stageToLabel(data.stage),
-          isThought: data.is_thought,
-          source: data.source || 'backend',
-          extra: Object.fromEntries(
-            Object.entries(data).filter(([k]) => !['ts', 'level', 'msg', 'stage', 'is_thought', 'source'].includes(k))
-          ),
-        };
-
-        setLogs((prev) => {
-          const newLogs = [...prev, entry];
-          return newLogs.length > 500 ? newLogs.slice(-500) : newLogs;
-        });
-
-        setIsTyping(true);
-        setTimeout(() => setIsTyping(false), 300);
-      } catch (e) {
-        console.error('Failed to parse SSE message:', e);
-      }
-    };
-
-    es.addEventListener('done', () => {
-      es.close();
-      setIsRunning(false);
-      setConnectionStatus('disconnected');
-      clearReconnectTimeout();
-    });
-
-    es.onerror = () => {
-      es.close();
-
-      if (status === 'success' || status === 'failed') {
-        setConnectionStatus('disconnected');
-        return;
-      }
-
-      if (reconnectAttemptRef.current >= RECONNECT_CONFIG.maxAttempts) {
-        setConnectionStatus('disconnected');
-        console.error(`[ThoughtLog] SSE reconnect failed, max attempts reached (${RECONNECT_CONFIG.maxAttempts})`);
-        return;
-      }
-
-      reconnectAttemptRef.current += 1;
-      const currentAttempt = reconnectAttemptRef.current;
-      setConnectionStatus('reconnecting');
-
-      const delay = Math.min(
-        reconnectDelayRef.current * Math.pow(RECONNECT_CONFIG.backoffMultiplier, currentAttempt - 1),
-        RECONNECT_CONFIG.maxDelay
-      );
-
-      console.log(`[ThoughtLog] SSE disconnected, reconnecting in ${delay}ms (attempt ${currentAttempt})...`);
-
-      reconnectTimeoutRef.current = setTimeout(() => {
-        connectSSE();
-      }, delay);
-    };
-  }, [pipelineId, status, clearReconnectTimeout]);
-
-  // SSE connection management
-  useEffect(() => {
-    connectSSE();
-
+    // Terminal pipelines can still replay their retained logs.
+    timer = setTimeout(connect, 0);
     return () => {
-      clearReconnectTimeout();
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
+      close();
+      reconnectRef.current = null;
     };
-  }, [pipelineId, initialIsRunning, connectSSE, clearReconnectTimeout]);
+  }, [pipelineId, terminal]);
 
-  // Manual reconnect
-  const handleManualReconnect = useCallback(() => {
-    reconnectAttemptRef.current = 0;
-    reconnectDelayRef.current = RECONNECT_CONFIG.initialDelay;
-    connectSSE();
-  }, [connectSSE]);
-
-  // Handle paused state
-  useEffect(() => {
-    if (status === 'paused' && !hasPausedRef.current) {
-      hasPausedRef.current = true;
-      setLogs((currentLogs) => [
-        ...currentLogs,
-        {
-          id: 'paused-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9),
-          timestamp: new Date(),
-          type: 'paused',
-          message: 'Analysis complete - awaiting approval',
-          details: 'Pipeline paused. Review the highlighted nodes for detailed proposals.',
-          source: 'system',
-        },
-      ]);
-    } else if (status === 'running' && hasPausedRef.current) {
-      hasPausedRef.current = false;
-    }
-  }, [status]);
+  const handleManualReconnect = () => {
+    setConnectionStatus('connecting');
+    reconnectRef.current?.();
+  };
 
   // Auto scroll to bottom
   useEffect(() => {
@@ -303,7 +243,9 @@ export function ThoughtLog({ pipelineId, stageId, status, isRunning: initialIsRu
       case 'connecting':
         return { text: 'CONNECTING', color: 'text-amber-600', bg: 'bg-amber-500', animate: true };
       case 'reconnecting':
-        return { text: `RECONNECTING ${reconnectAttemptRef.current}/${RECONNECT_CONFIG.maxAttempts}`, color: 'text-amber-600', bg: 'bg-amber-500', animate: true };
+        return { text: `RECONNECTING ${attempt}/${RECONNECT_CONFIG.maxAttempts}`, color: 'text-amber-600', bg: 'bg-amber-500', animate: true };
+      case 'complete':
+        return { text: 'COMPLETE', color: 'text-slate-500', bg: 'bg-slate-400', animate: false };
       default:
         return { text: 'OFFLINE', color: 'text-slate-400', bg: 'bg-slate-400', animate: false };
     }
@@ -319,7 +261,7 @@ export function ThoughtLog({ pipelineId, stageId, status, isRunning: initialIsRu
   });
 
   // Format extra data for display
-  const formatExtra = (extra?: Record<string, any>): string => {
+  const formatExtra = (extra?: Record<string, unknown>): string => {
     if (!extra) return '';
     const entries = Object.entries(extra).slice(0, 3);
     return entries.map(([k, v]) => `${k}=${v}`).join(' | ');
@@ -327,6 +269,8 @@ export function ThoughtLog({ pipelineId, stageId, status, isRunning: initialIsRu
 
   return (
     <div className="h-[600px] flex flex-col bg-white rounded-lg border border-slate-200 overflow-hidden shadow-sm">
+      {replayGap && <p role="status" className="px-4 py-2 text-xs text-amber-800">部分早期日志已超出服务器的重放保留范围。</p>}
+      {status === 'paused' && <p className="px-4 py-2 text-xs text-blue-700">流水线已暂停，等待处理。</p>}
       {/* Terminal Header */}
       <div className="flex items-center justify-between px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex-shrink-0">
         <div className="flex items-center gap-3">
@@ -362,7 +306,7 @@ export function ThoughtLog({ pipelineId, stageId, status, isRunning: initialIsRu
               <span className="font-mono">METRICS</span>
             </button>
           </div>
-          {connectionStatus === 'disconnected' && status !== 'success' && status !== 'failed' && (status === 'running' || status === 'paused') && (
+          {(connectionStatus === 'disconnected' || connectionStatus === 'reconnecting') && (
             <button
               onClick={handleManualReconnect}
               className="flex items-center gap-1.5 px-2.5 py-1 text-xs text-slate-500 hover:text-slate-700 hover:bg-slate-100 rounded transition-colors"
@@ -390,8 +334,9 @@ export function ThoughtLog({ pipelineId, stageId, status, isRunning: initialIsRu
             <Activity className="w-8 h-8 mb-3 opacity-50" />
             <p className="text-sm font-mono">
               {connectionStatus === 'connecting' ? 'Connecting to log stream...' :
-               connectionStatus === 'reconnecting' ? `Reconnecting (${reconnectAttemptRef.current}/${RECONNECT_CONFIG.maxAttempts})...` :
-               'Waiting for Agent to start...'}
+               connectionStatus === 'reconnecting' ? `Reconnecting (${attempt}/${RECONNECT_CONFIG.maxAttempts})...` :
+               connectionStatus === 'complete' ? 'Log stream complete.' :
+               connectionStatus === 'disconnected' ? 'Log stream offline.' : 'Waiting for Agent to start...'}
             </p>
           </div>
         ) : (
@@ -429,7 +374,7 @@ export function ThoughtLog({ pipelineId, stageId, status, isRunning: initialIsRu
                         <span className="inline-block w-2 h-4 ml-1 bg-blue-500 animate-pulse" />
                       )}
                     </span>
-                    {log.details && log.details !== stageToLabel(log.details) && (
+                    {log.details && (
                       <span className="text-xs text-slate-400 ml-2">
                         [{log.details}]
                       </span>

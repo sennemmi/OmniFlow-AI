@@ -1,4 +1,5 @@
-import type { Pipeline, PipelineStage } from '@types';
+import { getLayerResults, getProtectedLayer, getTestingResult } from './pipelineQuality';
+import type { DeliveryOutput, Pipeline, PipelineStage, PipelineStageOutput } from '@types';
 
 // ============================================
 // Pipeline 报告导出工具 - 生成结构化 Markdown 文档
@@ -22,7 +23,7 @@ export function buildMarkdownFromPipeline(pipeline: Pipeline): string {
   }
 
   // 2. 架构师分析
-  sections.push(buildArchitectSection(requirementStage?.output_data));
+  sections.push(buildArchitectSection(requirementStage?.output_data ?? undefined));
 
   // 3. 技术设计方案
   const designStage = findStage(pipeline, 'DESIGN');
@@ -39,14 +40,13 @@ export function buildMarkdownFromPipeline(pipeline: Pipeline): string {
   // 5. 测试结果
   const testingStage = findStage(pipeline, 'UNIT_TESTING');
   if (testingStage?.output_data) {
-    sections.push(buildTestingSection(testingStage.output_data));
+    const review = findStage(pipeline, 'CODE_REVIEW')?.output_data?.review_report;
+    sections.push(buildTestingSection({ ...testingStage.output_data, review_report: review ?? testingStage.output_data.review_report }));
   }
 
   // 6. 交付信息
-  const deliveryStage = findStage(pipeline, 'DELIVERY');
-  if (deliveryStage?.output_data) {
-    sections.push(buildDeliverySection(deliveryStage.output_data));
-  }
+  const delivery = findStage(pipeline, 'DELIVERY')?.output_data ?? pipeline.delivery;
+  if (delivery) sections.push(buildDeliverySection(delivery));
 
   // 7. 执行统计
   sections.push(buildStatisticsSection(pipeline));
@@ -222,90 +222,49 @@ function buildCodingSection(outputData: Record<string, unknown>): string {
 /**
  * 构建测试结果部分
  */
-function buildTestingSection(outputData: Record<string, unknown>): string {
-  const sections: string[] = [];
-  sections.push('## 5. 测试结果\n');
+function buildTestingSection(outputData: PipelineStageOutput): string {
+  const sections = ['## 5. 测试结果\n'];
+  const result = getTestingResult(outputData);
+  if (result) {
+    sections.push(result.test_run_success ? '**质量门禁通过**\n' : '**质量门禁尚未通过**\n');
 
-  const testingResult = outputData.testing_result as Record<string, unknown> | undefined;
-  if (testingResult) {
-    const testGenerated = testingResult.test_generated as boolean;
-    const testRunSuccess = testingResult.test_run_success as boolean;
-    const overallSuccess = testingResult.overall_success as boolean | undefined;
-    const testError = testingResult.test_error as string | undefined;
-    const contractCheck = testingResult.contract_check as {
-      passed: boolean;
-      missing_symbols: string[];
-      total_symbols: number;
-    } | undefined;
-
-    // 总体结果
-    if (overallSuccess) {
-      sections.push('✅ **契约检查通过且所有测试通过**\n');
-    } else if (testRunSuccess) {
-      sections.push('✅ **所有测试通过**\n');
-    } else if (testGenerated) {
-      sections.push('⚠️ **测试未通过**\n');
-    } else {
-      sections.push('❌ **未生成测试文件**\n');
-    }
-
-    // 契约检查结果
-    if (contractCheck) {
+    const contract = result.contract_check;
+    if (contract) {
       sections.push('### 契约检查\n');
-      if (contractCheck.passed) {
-        sections.push(`✅ **通过** (${contractCheck.total_symbols} 个符号已实现)\n`);
-      } else {
-        sections.push(`❌ **失败** (${contractCheck.missing_symbols.length}/${contractCheck.total_symbols} 个符号未实现)\n`);
-        if (contractCheck.missing_symbols.length > 0) {
-          sections.push('**未实现的符号：**\n');
-          contractCheck.missing_symbols.forEach(sym => {
-            sections.push(`- \`${sym}\``);
-          });
-          sections.push('');
-        }
+      sections.push((contract.success ?? contract.passed) ? '**通过**' : '**失败**');
+      for (const issue of [...(contract.violations ?? []), ...(contract.missing_symbols ?? [])]) {
+        sections.push('- ' + issue);
+      }
+      for (const warning of contract.warnings ?? []) {
+        sections.push('- 警告：' + warning);
       }
     }
 
-    // 分层测试结果
-    const testRunLayers = testingResult.test_run_layers as Array<{
-      layer: string;
-      passed: boolean;
-      summary: string;
-    }> | undefined;
-    if (testRunLayers && testRunLayers.length > 0) {
-      sections.push('### 分层测试详情\n');
-      sections.push('| 层级 | 状态 | 摘要 |');
-      sections.push('|------|------|------|');
-      testRunLayers.forEach(layer => {
-        const status = layer.passed ? '✅ 通过' : '❌ 失败';
-        sections.push(`| ${layer.layer} | ${status} | ${layer.summary} |`);
-      });
-      sections.push('');
+    sections.push('\n### 分层测试详情\n');
+    for (const { label, layer } of getLayerResults(result)) {
+      const status = !layer ? '未运行' : layer.status === 'SKIP' ? '已跳过' : layer.passed ? '通过' : '失败';
+      sections.push('- **' + label + '** · ' + status + (layer?.summary ? ' · ' + layer.summary : ''));
+      for (const test of layer?.failed_tests ?? []) sections.push('  - ' + test);
     }
 
-    if (testError) {
-      sections.push('### 错误信息\n');
-      sections.push('```\n' + testError + '\n```\n');
+    if (getProtectedLayer(result)) {
+      sections.push('\n**受保护基线需人工裁决。系统未自动修改受保护测试。**');
+      for (const path of new Set([...(result.blocked_writes ?? []), ...(result.defense_violations ?? [])])) {
+        sections.push('- ' + path);
+      }
+    }
+
+    if (result.error || result.test_error) sections.push('\n**失败诊断** · ' + (result.error ?? result.test_error));
+    if (result.change_manifest?.length) {
+      sections.push('\n### 已验证变更清单\n');
+      if (result.baseline_commit) sections.push('基线 · ' + result.baseline_commit);
+      for (const file of result.change_manifest) {
+        sections.push('- ' + file.change_type + ' ' + file.file_path + ' · ' + (file.old_hash ?? '∅') + ' → ' + (file.new_hash ?? '∅'));
+      }
     }
   }
 
-  // 【新增】AI 代码审查报告
-  const reviewReport = outputData.review_report as {
-    issues: Array<{
-      severity: 'high' | 'medium' | 'low';
-      category: string;
-      description: string;
-      suggestion: string;
-      file_path?: string;
-      line_number?: number;
-    }>;
-    overall_assessment: string;
-    summary: string;
-    improvement_suggestions: string[];
-    risk_level: 'high' | 'medium' | 'low';
-    approval_recommendation: 'approve' | 'approve_with_caution' | 'reject';
-  } | undefined;
-
+  const reviewReport = outputData.review_report;
   if (reviewReport) {
     sections.push('### AI 代码审查报告\n');
 
@@ -368,15 +327,15 @@ function buildTestingSection(outputData: Record<string, unknown>): string {
 /**
  * 构建交付信息部分
  */
-function buildDeliverySection(outputData: Record<string, unknown>): string {
+function buildDeliverySection(outputData: DeliveryOutput): string {
   const sections: string[] = [];
   sections.push('## 6. 交付信息\n');
 
-  const gitBranch = outputData.git_branch as string | undefined;
-  const commitHash = outputData.commit_hash as string | undefined;
-  const prUrl = outputData.pr_url as string | undefined;
-  const prCreated = outputData.pr_created as boolean | undefined;
-  const executionSummary = outputData.execution_summary as { success: number; total: number } | undefined;
+  const { git_branch: gitBranch, commit_hash: commitHash, pr_url: prUrl,
+    pr_created: prCreated, retryable, execution_summary: executionSummary } = outputData;
+  const error = outputData.error_message ?? outputData.error;
+  if (retryable && !prCreated) sections.push('**PR 创建失败，交付暂停等待重试。**');
+  if (error && !prCreated) sections.push('- ' + error);
 
   if (gitBranch) {
     sections.push(`- **Branch**: \`${gitBranch}\``);
@@ -384,7 +343,7 @@ function buildDeliverySection(outputData: Record<string, unknown>): string {
   if (commitHash) {
     sections.push(`- **Commit**: \`${commitHash.slice(0, 8)}\``);
   }
-  if (prUrl) {
+  if (prCreated && prUrl) {
     sections.push(`- **PR**: ${prUrl}`);
   }
   if (prCreated !== undefined) {

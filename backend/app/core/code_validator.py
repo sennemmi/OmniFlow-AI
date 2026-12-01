@@ -99,6 +99,29 @@ class CodeValidator:
         return None
 
     @staticmethod
+    def check_required_exports(files: dict[str, str]) -> list[str]:
+        """Check stable public exports by their module-level AST definitions."""
+        import ast
+
+        required = {
+            "app/core/database.py": {"get_session"},
+            "app/core/response.py": {"success_response", "error_response"},
+        }
+        violations = []
+        for path, content in files.items():
+            exports = required.get(path.removeprefix("backend/"))
+            if not exports:
+                continue
+            try:
+                tree = ast.parse(content)
+            except SyntaxError as exc:
+                violations.append(f"{path}: {exc.msg}")
+                continue
+            functions = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            violations.extend(f"{path}: missing public function {name}" for name in sorted(exports - functions))
+        return violations
+
+    @staticmethod
     def post_write_hook(file_path: str, content: str) -> Optional[str]:
         """
         确定性后置钩子：写入后验证代码关键约束
@@ -165,26 +188,9 @@ class CodeValidator:
         if has_async_def and not has_await:
             logger.warning(f"[PostWriteHook] [{file_path}] 包含 async def 但没有使用 await，请检查是否需要异步")
 
-        # 5. 模块导出契约检查 - 防止破坏公共 API
-        if 'app/core/database.py' in file_path:
-            logger.info(f"[PostWriteHook] 检查核心模块导出契约: app/core/database.py")
-            has_get_session = 'def get_session' in content
-            if not has_get_session:
-                logger.error(f"[PostWriteHook] [严重错误] app/core/database.py 缺少 get_session 函数！")
-                return "[严重错误] 禁止删除 app/core/database.py 中的 get_session 函数！"
-            logger.info(f"[PostWriteHook] app/core/database.py 导出契约检查通过")
-
-        if 'app/core/response.py' in file_path:
-            logger.info(f"[PostWriteHook] 检查核心模块导出契约: app/core/response.py")
-            has_success_response = 'def success_response' in content
-            has_error_response = 'def error_response' in content
-            if not has_success_response:
-                logger.error(f"[PostWriteHook] [严重错误] app/core/response.py 缺少 success_response 函数！")
-                return "[严重错误] 禁止删除 app/core/response.py 中的 success_response 函数！"
-            if not has_error_response:
-                logger.error(f"[PostWriteHook] [严重错误] app/core/response.py 缺少 error_response 函数！")
-                return "[严重错误] 禁止删除 app/core/response.py 中的 error_response 函数！"
-            logger.info(f"[PostWriteHook] app/core/response.py 导出契约检查通过")
+        export_errors = CodeValidator.check_required_exports({file_path: content})
+        if export_errors:
+            return export_errors[0]
 
         # 6. 检查 @router. 装饰器是否在 router = APIRouter() 之后
         if has_decorator and has_router_init:

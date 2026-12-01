@@ -8,6 +8,7 @@
 import ast
 import logging
 import re
+import shlex
 from typing import Dict, List, Optional, Any, Set
 
 from app.service.sandbox_file_service import SandboxFileService
@@ -60,43 +61,23 @@ class CodeValidationService:
         Args:
             file_path: 文件路径（相对于 backend/ 的路径）
             pipeline_id: Pipeline ID
-            content: 可选，如果提供则先写入沙箱再检查
+            content: 可选，直接编译提供的内容。未提供时读取沙箱文件。
 
         Returns:
             None 表示语法正确，否则返回 SyntaxErrorInfo
         """
         try:
-            # 【修复】正确处理各种路径格式
-            # 移除 /workspace/backend/ 或 /workspace/ 前缀，以及开头的 backend/
-            clean_path = file_path.replace("\\", "/").lstrip("/")
-            for prefix in ("/workspace/backend/", "/workspace/", "workspace/backend/", "workspace/"):
-                if clean_path.startswith(prefix.lstrip("/")):
-                    clean_path = clean_path[len(prefix.lstrip("/")):]
-                    break
-            # 移除开头的 backend/
-            while clean_path.startswith("backend/"):
-                clean_path = clean_path[8:]
-            # 移除开头的 /
-            clean_path = clean_path.lstrip("/")
+            from app.service.sandbox_workspace import workspace_path
 
-            full_path = f"/workspace/backend/{clean_path}"
-
-            # 如果提供了内容，先写入沙箱
-            if content is not None:
-                file_service = SandboxFileService(pipeline_id=pipeline_id)
-                write_result = await file_service.write_file(clean_path, content)
-                if not write_result.get("success"):
-                    return SyntaxErrorInfo(
-                        file=clean_path,
-                        error=write_result.get("error", "写入沙箱失败"),
-                        line=0
-                    )
-
-            # 在沙箱内执行语法检查
+            clean_path = workspace_path(file_path, backend_relative=True)
+            if content is None:
+                content = await sandbox_manager.read_file(pipeline_id, clean_path)
+            command = shlex.join([
+                "python", "-I", "-c", "import sys; compile(sys.stdin.buffer.read(), sys.argv[1], 'exec')",
+                clean_path,
+            ])
             result = await sandbox_manager.exec(
-                pipeline_id,
-                f"python -m py_compile {full_path} 2>&1",
-                timeout=10
+                pipeline_id, command, timeout=10, stdin=content.encode("utf-8")
             )
 
             if result.exit_code != 0:
@@ -144,9 +125,9 @@ class CodeValidationService:
 
         for fc in code_files:
             fp = fc.get("file_path", "")
-            content = fc.get("content", "")
+            content = fc.get("content")
 
-            if not fp or not content or not fp.endswith(".py"):
+            if not fp or not fp.endswith(".py"):
                 continue
 
             error_info = await self.check_syntax_in_sandbox(fp, pipeline_id, content)

@@ -139,6 +139,14 @@ class GitProviderService:
         except Exception as e:
             raise GitProviderError(f"Git 命令执行异常: {e}")
 
+    def read_blob(self, revision_path: str) -> Optional[bytes]:
+        result = subprocess.run(
+            ["git", "cat-file", "blob", revision_path],
+            cwd=self.repo_path,
+            capture_output=True,
+        )
+        return result.stdout if result.returncode == 0 else None
+
     def create_branch(self, branch_name: str, base_branch: str = "main") -> GitResult:
         """
         创建新分支

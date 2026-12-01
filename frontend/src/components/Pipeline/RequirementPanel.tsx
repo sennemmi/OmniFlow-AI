@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { FileText, CheckCircle2, Clock, FolderTree, Target, ExternalLink, AlertCircle } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
+import { FileText, CheckCircle2, Clock, FolderTree, Target, ExternalLink } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { SimpleMarkdown } from '@components/Common/SimpleMarkdown';
 import { apiGet } from '@utils/axios';
@@ -13,13 +13,13 @@ interface RequirementPanelProps {
 }
 
 // 【新增】检查文件是否存在
-async function checkFileExists(filePath: string): Promise<boolean> {
+async function checkFileExists(filePath: string, signal: AbortSignal): Promise<boolean> {
   try {
     console.log(`[DEBUG] 检查文件是否存在: ${filePath}`);
     // 【修复】apiGet 返回的是业务数据（data.data），不是完整的响应对象
     // 如果请求成功，说明文件存在；如果请求失败（404），说明文件不存在
     const fileData = await apiGet<{path: string; name: string; content: string}>(
-      `/workspace/files/content?path=${encodeURIComponent(filePath)}`
+      `/workspace/files/content?path=${encodeURIComponent(filePath)}`, undefined, signal
     );
     console.log(`[DEBUG] 文件 ${filePath} 存在，数据:`, fileData);
     // 如果成功获取到文件数据，说明文件存在
@@ -32,39 +32,23 @@ async function checkFileExists(filePath: string): Promise<boolean> {
 }
 
 export function RequirementPanel({ outputData }: RequirementPanelProps) {
-  // 【新增】跟踪文件存在状态
-  const [fileExistence, setFileExistence] = useState<Record<string, boolean>>({});
-  const [isCheckingFiles, setIsCheckingFiles] = useState(false);
+  const affectedFiles = outputData?.affected_files as string[] | undefined;
+  const { data: fileExistence = {}, isFetching: isCheckingFiles } = useQuery({
+    queryKey: ['requirement-files', affectedFiles],
+    queryFn: async ({ signal }) => Object.fromEntries(
+      await Promise.all((affectedFiles ?? []).map(async file => [file, await checkFileExists(file, signal)] as const))
+    ),
+    enabled: Boolean(affectedFiles?.length),
+  });
 
   if (!outputData) {
-    return (
-      <div className="p-4 bg-bg-secondary rounded-xl text-text-tertiary text-sm">
-        暂无需求分析数据
-      </div>
-    );
+    return <div className="p-4 bg-bg-secondary rounded-xl text-text-tertiary text-sm">暂无需求分析数据</div>;
   }
 
   const featureDescription = outputData.feature_description as string | undefined;
   const acceptanceCriteria = outputData.acceptance_criteria as string[] | undefined;
-  const affectedFiles = outputData.affected_files as string[] | undefined;
   const estimatedEffort = outputData.estimated_effort as string | undefined;
   const technicalDesign = outputData.technical_design as string | undefined;
-
-  // 【新增】检查所有受影响文件的存在性
-  useEffect(() => {
-    if (affectedFiles && affectedFiles.length > 0) {
-      setIsCheckingFiles(true);
-      const checkFiles = async () => {
-        const existence: Record<string, boolean> = {};
-        for (const file of affectedFiles) {
-          existence[file] = await checkFileExists(file);
-        }
-        setFileExistence(existence);
-        setIsCheckingFiles(false);
-      };
-      checkFiles();
-    }
-  }, [affectedFiles]);
 
   return (
     <div className="space-y-6">

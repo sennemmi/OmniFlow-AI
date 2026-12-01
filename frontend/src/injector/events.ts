@@ -59,6 +59,7 @@ class EventBus {
       const index = handlers.indexOf(handler as EventHandler);
       if (index > -1) {
         handlers.splice(index, 1);
+        if (!handlers.length) this.handlers.delete(event);
       }
     }
   }
@@ -71,7 +72,7 @@ class EventBus {
   emit<K extends keyof OmniEvents>(event: K, data: OmniEvents[K]): void {
     const handlers = this.handlers.get(event);
     if (handlers) {
-      handlers.forEach((handler) => {
+      [...handlers].forEach((handler) => {
         try {
           handler(data);
         } catch (error) {

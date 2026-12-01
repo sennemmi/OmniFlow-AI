@@ -90,8 +90,7 @@ export function isCodeStage(stage: PipelineStage | null): boolean {
   const name = stage.name?.toLowerCase() || '';
   return name.includes('code') ||
          name.includes('编码') ||
-         stage.name === 'CODING' ||
-         stage.name === 'CODE_REVIEW';
+         name === 'coding';
 }
 
 // 判断是否是测试阶段

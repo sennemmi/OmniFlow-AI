@@ -90,10 +90,6 @@ def _sync_cleanup_sandbox_pool():
         error(f"[atexit] 查找容器失败", error=str(e))
 
 
-# 注册 atexit 清理函数
-atexit.register(_sync_cleanup_sandbox_pool)
-
-
 async def _prewarm_sandbox_pool():
     """启动时预热 Sandbox 容器池"""
     try:
@@ -103,6 +99,8 @@ async def _prewarm_sandbox_pool():
 
         project_path = str(Path(settings.TARGET_PROJECT_PATH).resolve())
         await sandbox_manager.init_pool(project_path)
+        if sandbox_manager.pool_has_containers:
+            atexit.register(_sync_cleanup_sandbox_pool)
     except Exception:
         error("预热 Sandbox 池失败", exc_info=True)
 

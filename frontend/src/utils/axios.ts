@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { AxiosError, AxiosInstance, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
+import type { AxiosError, AxiosInstance, InternalAxiosRequestConfig } from 'axios';
 import type { ApiResponse } from '@types';
 
 // ============================================
@@ -35,61 +35,53 @@ apiClient.interceptors.request.use(
   }
 );
 
-// 响应拦截器 - 统一处理 {success, data, error, request_id} 格式
-apiClient.interceptors.response.use(
-  (response: AxiosResponse<ApiResponse<unknown>>) => {
-    const { data } = response;
+export class ApiRequestError extends Error {
+  readonly status?: number;
+  readonly requestId?: string;
 
-    // 检查后端返回的成功状态
-    if (!data.success) {
-      // 业务逻辑错误
-      const error = new Error(data.error || '请求失败');
-      (error as Error & { requestId?: string }).requestId = data.request_id;
-      return Promise.reject(error);
-    }
-
-    // [注意] 直接返回业务数据，而不是放入 data 字段
-    return data.data as any;
-  },
-  (error: AxiosError<ApiResponse<unknown>>) => {
-    // HTTP 错误处理
-    if (error.response?.data) {
-      const apiError = error.response.data;
-      const customError = new Error(apiError.error || '服务器错误');
-      (customError as Error & { requestId?: string; status?: number }).requestId = apiError.request_id;
-      (customError as Error & { requestId?: string; status?: number }).status = error.response.status;
-      return Promise.reject(customError);
-    }
-
-    // 网络错误
-    if (error.request) {
-      return Promise.reject(new Error('网络错误，请检查连接'));
-    }
-
-    return Promise.reject(error);
+  constructor(message: string, status?: number, requestId?: string) {
+    super(message);
+    this.status = status;
+    this.requestId = requestId;
+    this.name = 'ApiRequestError';
   }
-);
+}
+
+async function unwrap<T>(request: Promise<{ data: ApiResponse<T> }>): Promise<T> {
+  try {
+    const { data } = await request;
+    if (!data.success) throw new ApiRequestError(data.error || '请求失败', undefined, data.request_id);
+    return data.data;
+  } catch (error) {
+    if (!axios.isAxiosError<ApiResponse<T>>(error)) throw error;
+    if (error.response) {
+      throw new ApiRequestError(error.response.data?.error || '服务器错误', error.response.status, error.response.data?.request_id);
+    }
+    if (error.request) throw new ApiRequestError('网络错误，请检查连接');
+    throw error;
+  }
+}
 
 // 生成请求 ID
 function generateRequestId(): string {
   return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 }
 
-// 包装响应类型 - 拦截器已返回业务数据，直接使用
-export async function apiGet<T>(url: string, params?: Record<string, unknown>): Promise<T> {
-  return apiClient.get<any, T>(url, { params });
+// API helpers expose the business payload and reject failed envelopes.
+export async function apiGet<T>(url: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  return unwrap(apiClient.get<ApiResponse<T>>(url, { params, signal }));
 }
 
 export async function apiPost<T>(url: string, data?: Record<string, unknown>): Promise<T> {
-  return apiClient.post<any, T>(url, data);
+  return unwrap(apiClient.post<ApiResponse<T>>(url, data));
 }
 
 export async function apiPut<T>(url: string, data?: Record<string, unknown>): Promise<T> {
-  return apiClient.put<any, T>(url, data);
+  return unwrap(apiClient.put<ApiResponse<T>>(url, data));
 }
 
 export async function apiDelete<T>(url: string): Promise<T> {
-  return apiClient.delete<any, T>(url);
+  return unwrap(apiClient.delete<ApiResponse<T>>(url));
 }
 
 export default apiClient;

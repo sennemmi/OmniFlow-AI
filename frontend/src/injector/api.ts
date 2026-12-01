@@ -60,8 +60,9 @@ class APIClient {
       });
 
       if (!response.ok) {
+        const body = await response.json().catch(() => null) as { error?: string } | null;
         throw new APIError(
-          `API 错误: ${response.status}`,
+          body?.error || 'API 错误: ' + response.status,
           response.status,
           response
         );
@@ -114,20 +115,25 @@ class APIClient {
   /**
    * 获取文件内容
    */
-  async getFileContent(filePath: string): Promise<FileContentResponse> {
-    return this.request<FileContentResponse>(
-      `/api/v1/code/file-content?path=${encodeURIComponent(filePath)}`
+  async readFile(filePath: string) {
+    const response = await this.request<FileContentResponse>(
+      '/api/v1/code/file-content?path=' + encodeURIComponent(filePath)
     );
+    if (!response.success || !response.data?.content_hash) {
+      throw new APIError(response.error || '无法读取文件或内容哈希');
+    }
+    return response.data;
   }
 
-  /**
-   * 写入文件内容
-   */
-  async writeFile(filePath: string, content: string): Promise<FileContentResponse> {
-    return this.request<FileContentResponse>(`/api/v1/code/file-content`, {
+  async writeFile(filePath: string, content: string, expectedHash: string) {
+    const response = await this.request<FileContentResponse<{ path: string; content_hash: string }>>('/api/v1/code/file-content', {
       method: 'PUT',
-      body: JSON.stringify({ path: filePath, content }),
+      body: JSON.stringify({ path: filePath, content, expected_hash: expectedHash }),
     });
+    if (!response.success || !response.data?.content_hash) {
+      throw new APIError(response.error || '写入失败或缺少写入回执');
+    }
+    return response.data;
   }
 
   /**
@@ -190,9 +196,9 @@ export const createPipeline = (data: Parameters<APIClient['createPipeline']>[0])
   api.createPipeline(data);
 export const getPipelineStatus = (pipelineId: string) =>
   api.getPipelineStatus(pipelineId);
-export const getFileContent = (filePath: string) => api.getFileContent(filePath);
-export const writeFile = (filePath: string, content: string) =>
-  api.writeFile(filePath, content);
+export const getFileContent = (filePath: string) => api.readFile(filePath);
+export const writeFile = (filePath: string, content: string, expectedHash: string) =>
+  api.writeFile(filePath, content, expectedHash);
 export const modifyCode = (payload: Parameters<APIClient['modifyCode']>[0]) =>
   api.modifyCode(payload);
 export const modifyBatch = (payload: Parameters<APIClient['modifyBatch']>[0]) =>

@@ -211,6 +211,13 @@ def extract_imported_symbols(content: str) -> Dict[str, Set[str]]:
     return imports
 
 
+def contract_module_path(module: str) -> str:
+    path = module.replace("\\", "/").removesuffix(".py")
+    if "/" not in path:
+        path = path.replace(".", "/")
+    return path.removeprefix("/workspace/").removeprefix("backend/") + ".py"
+
+
 def verify_contract(
     code_files: Dict[str, str],
     specs: List[Dict[str, Any]]
@@ -234,22 +241,8 @@ def verify_contract(
         if not module_path or not symbol_name:
             continue
 
-        # 确保模块路径以 .py 结尾
-        file_path = module_path
-        if not file_path.endswith(".py"):
-            file_path += ".py"
-
-        # 尝试多种路径格式匹配
-        # 因为 code_files 的键可能包含 backend/ 前缀或不包含
-        # 同时处理 spec 中的 module 可能带或不带 backend/ 前缀的情况
-        possible_paths = [
-            file_path,                          # 原始路径: app/api/v1/health.py
-            f"backend/{file_path}",             # 添加 backend/ 前缀: backend/app/api/v1/health.py
-        ]
-        
-        # 如果 file_path 已经有 backend/ 前缀，也尝试不带前缀的
-        if file_path.startswith("backend/"):
-            possible_paths.append(file_path[8:])  # 移除 backend/ 前缀
+        file_path = contract_module_path(module_path)
+        possible_paths = [file_path, f"backend/{file_path}"]
 
         content = None
         matched_path = None
@@ -288,10 +281,11 @@ def verify_test_imports(
     Returns:
         违规导入的符号列表
     """
-    # 构建允许的符号集合
-    allowed_symbols: Set[str] = set()
+    allowed_symbols = {}
     for spec in interface_specs:
-        allowed_symbols.add(spec.get("symbol_name", ""))
+        module = spec.get("module")
+        if module:
+            allowed_symbols.setdefault(contract_module_path(module), set()).add(spec.get("symbol_name", ""))
 
     # 提取测试文件的导入
     imports = extract_imported_symbols(test_content)
@@ -302,7 +296,7 @@ def verify_test_imports(
         # 只检查从 app 包导入的符号
         if module.startswith("app."):
             for symbol in symbols:
-                if symbol not in allowed_symbols:
+                if symbol not in allowed_symbols.get(contract_module_path(module), set()):
                     violations.append(f"{symbol} from {module}")
 
     return violations
@@ -527,38 +521,32 @@ def verify_return_fields_consistency(
         if not required_keys:
             continue
         
-        # 在所有代码文件中查找该函数
-        found = False
-        for file_path, content in code_files.items():
-            try:
-                tree = ast.parse(content)
-                
-                for node in ast.walk(tree):
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        if node.name == symbol_name:
-                            found = True
-                            actual_keys = _extract_return_keys_from_function(node)
-                            
-                            if actual_keys:
-                                missing_keys = required_keys - actual_keys
-                                if missing_keys:
-                                    mismatches.append({
-                                        "symbol": symbol_name,
-                                        "file": file_path,
-                                        "error": "返回字段与契约不一致",
-                                        "missing_keys": list(missing_keys),
-                                        "required_keys": list(required_keys),
-                                        "actual_keys": list(actual_keys)
-                                    })
-                            break
-                
-                if found:
-                    break
-                    
-            except SyntaxError:
-                logger.warning(f"[ContractChecker] 无法解析文件进行返回字段检查: {file_path}")
+        module = spec.get("module")
+        if not module:
+            continue
+        file_path = contract_module_path(module)
+        if file_path not in code_files:
+            file_path = f"backend/{file_path}"
+        content = code_files.get(file_path)
+        if content is None:
+            continue
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            continue
+
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != symbol_name:
                 continue
-    
+            keys = _extract_return_keys_from_function(node)
+            if keys and required_keys - keys:
+                mismatches.append({
+                    "symbol": symbol_name, "file": file_path,
+                    "error": "返回字段与契约不一致", "missing_keys": sorted(required_keys - keys),
+                    "required_keys": sorted(required_keys), "actual_keys": sorted(keys - {None}),
+                })
+            break
+
     return mismatches
 
 
@@ -578,6 +566,12 @@ def check_contract_before_test(
     Returns:
         检查结果，包含 success 和 violations
     """
+    from app.core.code_validator import CodeValidator
+
+    export_errors = CodeValidator.check_required_exports(code_files)
+    if export_errors:
+        return {"success": False, "violations": export_errors, "type": "missing_public_exports"}
+
     interface_specs = design_output.get("interface_specs", [])
 
     if not interface_specs:

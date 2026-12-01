@@ -84,16 +84,14 @@ class RequirementHandler(StageHandler):
             # 【关键修复】为 ArchitectAgent 注入 SandboxFileService，确保在沙箱模式下执行
             from app.service.sandbox_file_service import SandboxFileService
             file_service = SandboxFileService(pipeline_id)
-            architect_agent.set_file_service(file_service)
-
-            # 调用 ArchitectAgent
             t2 = time.perf_counter()
-            arch_result = await architect_agent.analyze(
-                requirement=architect_context["requirement"],
-                element_context=architect_context["element_context"],
-                pipeline_id=pipeline_id,
-                project_path=project_path
-            )
+            with architect_agent.tool_context(file_service):
+                arch_result = await architect_agent.analyze(
+                    requirement=architect_context["requirement"],
+                    element_context=architect_context["element_context"],
+                    pipeline_id=pipeline_id,
+                    project_path=project_path,
+                )
             phase_timings["architect_analyze"] = int((time.perf_counter() - t2) * 1000)
 
             # 保存 Agent 调试信息
@@ -197,8 +195,6 @@ class RequirementHandler(StageHandler):
                 await WorkflowService.set_pipeline_paused(pipeline, context.session)
             else:
                 await WorkflowService.set_pipeline_failed(pipeline, context.session)
-                from app.core.sse_log_buffer import remove_buffer
-                remove_buffer(context.pipeline_id)
 
     async def handle_error(
         self,

@@ -372,7 +372,7 @@ class WorkflowService:
             session: 数据库会话
         """
         from app.models.pipeline import StageStatus
-        from app.core.sse_log_buffer import push_log, remove_buffer
+        from app.core.sse_log_buffer import push_log
         
         # 1. 标记当前阶段为失败
         if pipeline.current_stage:
@@ -400,9 +400,6 @@ class WorkflowService:
             f"Pipeline 已被终止: {reason}",
             stage=pipeline.current_stage.value if pipeline.current_stage else "UNKNOWN"
         )
-        
-        # 4. 清理 SSE 缓冲区
-        remove_buffer(pipeline.id)
         
         info(
             "Pipeline 已被用户终止",

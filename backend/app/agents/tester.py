@@ -853,7 +853,8 @@ async def test_file_upload():
         code_output: Dict[str, Any],
         target_files: Optional[Dict[str, Any]] = None,
         pipeline_id: Optional[int] = None,
-        max_retries: int = 3
+        max_retries: int = 3,
+        error_context: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         根据设计方案和生成的代码生成测试
@@ -910,6 +911,9 @@ async def test_file_upload():
                     await push_log(pipeline_id, "info", f"   - {spec.get('symbol_name')} in {spec.get('module', '?')}", stage="TESTING")
                 if len(interface_specs) > 3:
                     await push_log(pipeline_id, "info", f"   ... 等共 {len(interface_specs)} 个符号", stage="TESTING")
+
+        if error_context:
+            design_output = {**design_output, "test_review_feedback": error_context}
 
         initial_state = {
             "design_output": design_output,

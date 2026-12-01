@@ -4,11 +4,11 @@
 提供文件路径处理、内容操作等通用工具
 """
 
-import difflib
 import logging
 from typing import Dict, List, Optional, Tuple
 
 from app.service.sandbox_file_service import SandboxFileService
+from app.service.sandbox_workspace import GENERATED_TESTS, content_hash, is_read_only, workspace_path
 
 logger = logging.getLogger(__name__)
 
@@ -39,31 +39,14 @@ def clean_backend_prefix(file_path: str) -> str:
     return file_path.replace("backend/", "").replace("backend\\", "").lstrip("/")
 
 
-def group_files_by_change_type(code_files: List[Dict]) -> Tuple[Dict[str, List[Dict]], List[Dict]]:
-    """
-    按 change_type 对文件进行分组
-
-    Args:
-        code_files: 代码文件列表
-
-    Returns:
-        (merged_by_file, add_files) - modify 文件按路径分组，add 文件单独列表
-    """
-    merged_by_file: Dict[str, List[Dict]] = {}
-    add_files: List[Dict] = []
-
-    for fc in code_files:
-        fp = normalize_file_path(fc.get("file_path", ""))
-        change_type = fc.get("change_type")
-
-        if change_type == "add":
-            add_files.append(fc)
-        elif change_type == "modify":
-            if fp not in merged_by_file:
-                merged_by_file[fp] = []
-            merged_by_file[fp].append(fc)
-
-    return merged_by_file, add_files
+def replace_unique(source: str, search: str, replacement: str) -> Optional[str]:
+    """Apply an exact, unique block and reject overlapping occurrences."""
+    if not search or not search.strip():
+        return None
+    start = source.find(search)
+    if start < 0 or source.find(search, start + 1) >= 0:
+        return None
+    return source[:start] + replacement + source[start + len(search):]
 
 
 async def apply_modify_with_fallback(
@@ -72,155 +55,114 @@ async def apply_modify_with_fallback(
     search_block: str,
     replace_block: str,
     current_content: str,
-    retry_callback: Optional[callable] = None
-) -> Tuple[bool, str]:
-    """
-    应用 modify 操作，支持自适应匹配回退和重试
-
-    Args:
-        file_service: 文件服务
-        file_path: 文件路径
-        search_block: 搜索块
-        replace_block: 替换块
-        current_content: 当前文件内容
-        retry_callback: 重试回调函数，当 search_block 不匹配时调用
-
-    Returns:
-        (success, new_content) - 是否成功，新内容
-    """
-    if not search_block:
-        return False, current_content
-
-    if search_block in current_content:
-        new_content = current_content.replace(search_block, replace_block, 1)
-        return True, new_content
-
-    # 自适应匹配
-    current_lines = current_content.splitlines(keepends=True)
-    search_lines = search_block.splitlines(keepends=True)
-
-    best_match_start = -1
-    best_ratio = 0.0
-    min_match_len = len(search_lines)
-
-    if len(current_lines) < min_match_len:
-        # 自适应匹配失败，尝试重试
-        if retry_callback:
-            return await retry_callback(file_path, search_block, replace_block, current_content)
-        return False, current_content
-
-    for i in range(len(current_lines) - min_match_len + 1):
-        window = ''.join(current_lines[i:i + min_match_len])
-        ratio = difflib.SequenceMatcher(None, search_block, window).ratio()
-        if ratio > best_ratio and ratio > 0.6:
-            best_ratio = ratio
-            best_match_start = i
-
-    if best_match_start >= 0:
-        actual_match = ''.join(current_lines[best_match_start:best_match_start + len(search_lines)])
-        if actual_match.strip():
-            new_content = current_content.replace(actual_match, replace_block, 1)
-            return True, new_content
-
-    # 自适应匹配失败，尝试重试
+    retry_callback: Optional[callable] = None,
+) -> tuple[bool, str]:
+    updated = replace_unique(current_content, search_block, replace_block)
+    if updated is not None:
+        return True, updated
     if retry_callback:
         return await retry_callback(file_path, search_block, replace_block, current_content)
-
     return False, current_content
 
 
 async def merge_and_write_files(
     code_files: List[Dict],
     file_service: SandboxFileService,
-    retry_callback: Optional[callable] = None
+    retry_callback: Optional[callable] = None,
+    *,
+    written_files: Optional[List[Dict]] = None,
 ) -> tuple[int, List[str]]:
-    """
-    合并并写入文件（处理 modify 和 add）
-
-    Args:
-        code_files: 代码文件列表
-        file_service: 文件服务
-        retry_callback: search_block 不匹配时的重试回调函数
-
-    Returns:
-        (成功写入的文件数, 失败的变更列表)
-    """
-    written_count = 0
-    failed_changes: List[str] = []
-    merged_by_file, add_files = group_files_by_change_type(code_files)
-
-    print(f"   [文件写入] 开始处理: {len(merged_by_file)} 个 modify 文件, {len(add_files)} 个 add 文件")
-
-    # 处理 modify 文件
-    for fp, changes in merged_by_file.items():
-        print(f"   [文件写入] 处理 modify: {fp} (共 {len(changes)} 个变更)")
-        read_r = await file_service.read_file(fp)
-        if not read_r.exists:
-            logger.warning(f"跳过 modify: {fp} (文件不存在)")
-            print(f"   ⚠️ 跳过 modify: {fp} (文件不存在)")
-            failed_changes.append(f"modify 失败: {fp} 不存在")
+    """Compose changes per file and commit each file against the version read."""
+    groups: Dict[str, List[Dict]] = {}
+    failures = []
+    for change in code_files:
+        try:
+            path = workspace_path(change.get("file_path", ""), backend_relative=True)
+        except ValueError as exc:
+            failures.append(str(exc))
             continue
+        groups.setdefault(path, []).append(change)
 
-        current_content = read_r.content
-        print(f"   [文件写入] 读取原文件: {fp} ({len(current_content)} 字符)")
-        file_modified = False
-
-        for i, fc in enumerate(changes, 1):
-            search_block = fc.get("search_block", "")
-            replace_block = fc.get("replace_block", "")
-            content = fc.get("content", "")
-
-            print(f"   [文件写入] 应用变更 {i}/{len(changes)}: search_block={bool(search_block)}, content={bool(content)}")
-
-            if search_block:
-                success, new_content = await apply_modify_with_fallback(
-                    file_service, fp, search_block, replace_block, current_content, retry_callback
+    written_count = 0
+    for path, changes in groups.items():
+        before = await file_service.read_file(path)
+        if before.error:
+            failures.append(f"{path}: {before.error}")
+            continue
+        current = before.content
+        for change in changes:
+            kind = change.get("change_type")
+            search = change.get("search_block")
+            content = change.get("content")
+            if kind == "modify" and current is not None and search:
+                matched, updated = await apply_modify_with_fallback(
+                    file_service, path, search, change.get("replace_block", ""), current, retry_callback
                 )
-                if success:
-                    current_content = new_content
-                    file_modified = True
-                    print(f"   ✅ modify(搜索替换): {fp}")
-                else:
-                    # 记录失败，不再静默跳过
-                    failed_changes.append(
-                        f"modify 失败: {fp} 的 search_block 无法匹配\n"
-                        f"  search_block 前50字符: {repr(search_block[:50])}"
-                    )
-                    print(f"   ❌ modify(搜索块不匹配): {fp}")
-            elif content:
-                current_content = content
-                file_modified = True
-                print(f"   ✅ modify(完整覆盖): {fp}")
-
-        if file_modified:
-            await file_service.write_file(fp, current_content)
-            written_count += 1
-            print(f"   [文件写入] 已写入: {fp} ({len(current_content)} 字符)")
-
-    # 处理 add 文件
-    for fc in add_files:
-        fp = normalize_file_path(fc.get("file_path", ""))
-        content = fc.get("content", "")
-        if content:
-            await file_service.write_file(fp, content)
-            written_count += 1
-            print(f"   ✅ add: {fp} ({len(content)} 字符)")
+                if matched:
+                    current = updated
+                    continue
+            elif isinstance(content, str) and (
+                (kind == "add" and len(changes) == 1)
+                or (kind == "modify" and current is not None and not search)
+            ):
+                current = content
+                continue
+            failures.append(f"{path}: cannot apply {kind}; a patch must match exactly once")
+            break
         else:
-            logger.warning(f"⚠️ 跳过 add: {fp} (无 content)")
-            print(f"   ⚠️ 跳过 add: {fp} (无 content)")
-            failed_changes.append(f"add 失败: {fp} 无 content")
+            expected = content_hash(before.content) if before.exists else None
+            receipt = await file_service.write_file(path, current, expected_hash=expected)
+            if not receipt.get("success") or receipt.get("new_hash") != content_hash(current):
+                failures.append(f"{path}: {receipt.get('error') or 'invalid write receipt'}")
+                continue
+            written_count += 1
+            if written_files is not None:
+                written_files.append({
+                    "file_path": path, "content": current, "new_hash": receipt["new_hash"],
+                    "old_hash": expected, "change_type": "modify" if before.exists else "add",
+                })
 
-    # 处理 delete 类型（仅记录，不执行）
-    for fc in code_files:
-        if fc.get("change_type") == "delete":
-            fp = normalize_file_path(fc.get("file_path", ""))
-            logger.warning(f"⚠️ 跳过 delete: {fp} (测试环境不支持删除)")
-            print(f"   ⚠️ 跳过 delete: {fp} (测试环境不支持删除)")
+    return written_count, failures
 
-    print(f"   [文件写入] 总计: {written_count} 个文件写入成功 (合并了 {len(merged_by_file)} 个文件的多项修改)")
-    if failed_changes:
-        print(f"   [文件写入] 失败: {len(failed_changes)} 个变更")
-    return written_count, failed_changes
+
+class ProtectedTestWriteError(ValueError):
+    def __init__(self, path: str):
+        super().__init__(f"Protected test path: {path}")
+        self.path = path
+
+
+async def write_generated_tests(test_files: List[Dict], file_service: SandboxFileService) -> List[Dict]:
+    if not test_files:
+        raise ValueError("Tester returned no test files")
+    changes = []
+    seen = set()
+    for file in test_files:
+        path = workspace_path(file.get("file_path", ""), backend_relative=True)
+        if is_read_only(path):
+            raise ProtectedTestWriteError(path)
+        if not path.startswith(f"{GENERATED_TESTS}/") or path in seen:
+            raise ValueError(f"Invalid or duplicate generated test path: {path}")
+        if not isinstance(file.get("content"), str) or not file["content"].strip():
+            raise ValueError(f"Empty test file: {path}")
+        changes.append({**file, "file_path": path, "change_type": "add"})
+        seen.add(path)
+    written = []
+    _, failures = await merge_and_write_files(changes, file_service, written_files=written)
+    if failures:
+        raise ValueError("\n".join(failures))
+    return written
+
+
+async def read_workspace_files(paths, file_service: SandboxFileService) -> List[Dict]:
+    files = []
+    for path in dict.fromkeys(paths):
+        result = await file_service.read_file(path)
+        if not result.exists:
+            raise OSError(f"Unable to read {path}: {result.error or 'missing file'}")
+        files.append({
+            "file_path": path, "content": result.content, "new_hash": content_hash(result.content),
+        })
+    return files
 
 
 def extract_function_source(content: str, func_name: str) -> Optional[str]:

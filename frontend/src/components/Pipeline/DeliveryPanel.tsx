@@ -1,20 +1,19 @@
-import { GitBranch, GitCommit, ExternalLink, CheckCircle2, FileEdit, Clock } from 'lucide-react';
+import { GitBranch, GitCommit, ExternalLink, CheckCircle2, FileEdit, AlertTriangle } from 'lucide-react';
 
 // ============================================
 // 交付阶段面板 - 展示 Delivery 输出
 // 【修复】增加空值保护，防止字段缺失导致白屏
 // ============================================
 
-interface ExecutionSummary {
-  success: number;
-  total: number;
-}
+import type { DeliveryOutput } from '@types';
 
 interface DeliveryPanelProps {
-  outputData?: Record<string, unknown>;
+  outputData?: DeliveryOutput | null;
+  onRetry?: () => void;
+  isRetrying?: boolean;
 }
 
-export function DeliveryPanel({ outputData }: DeliveryPanelProps) {
+export function DeliveryPanel({ outputData, onRetry, isRetrying = false }: DeliveryPanelProps) {
   if (!outputData) {
     return (
       <div className="p-4 bg-bg-secondary rounded-xl text-text-tertiary text-sm">
@@ -23,26 +22,26 @@ export function DeliveryPanel({ outputData }: DeliveryPanelProps) {
     );
   }
 
-  // 【修复】使用可选链和默认值，防止字段缺失导致白屏
-  const gitBranch = (outputData.git_branch as string) || '';
-  const commitHash = (outputData.commit_hash as string) || '';
-  const prUrl = (outputData.pr_url as string) || '';
-  const prCreated = (outputData.pr_created as boolean) ?? false;
-  const executionSummary = outputData.execution_summary as ExecutionSummary | undefined;
+  const { git_branch: gitBranch, commit_hash: commitHash, pr_url: prUrl,
+    pr_created: prCreated, execution_summary: executionSummary, retryable } = outputData;
+  const error = outputData.error_message ?? outputData.error;
+  const heading = prCreated ? 'PR 创建成功' : retryable ? 'PR 创建失败，等待重试' : 'PR 尚未创建';
 
   return (
     <div className="space-y-6">
-      {/* 成功提示 */}
-      <div className="p-4 bg-status-success/10 border border-status-success/30 rounded-xl">
+      <div role={retryable && !prCreated ? 'alert' : undefined}
+        className={'p-4 rounded-xl border ' + (prCreated ? 'border-status-success/30 bg-status-success/10' : 'border-status-warning/30 bg-status-warning/10')}>
         <div className="flex items-start gap-3">
-          <CheckCircle2 className="w-5 h-5 text-status-success flex-shrink-0 mt-0.5" />
+          {prCreated ? <CheckCircle2 className="w-5 h-5 text-status-success" /> : <AlertTriangle className="w-5 h-5 text-status-warning" />}
           <div>
-            <h4 className="text-sm font-medium text-status-success">
-              ✅ Pipeline 执行成功完成
-            </h4>
-            <p className="text-xs text-text-secondary mt-1">
-              代码已成功提交到 Git 仓库并创建 Pull Request
-            </p>
+            <h4 className="text-sm font-medium">{heading}</h4>
+            {error && !prCreated && <p className="text-xs text-text-secondary mt-1">{error}</p>}
+            {retryable && !prCreated && gitBranch && commitHash && <p className="text-xs mt-1">已保留分支和提交，重试将复用已验证的提交。</p>}
+            {retryable && !prCreated && onRetry && (
+              <button type="button" className="btn-primary mt-3" disabled={isRetrying} onClick={onRetry}>
+                {isRetrying ? '正在重试…' : '重试创建 PR'}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -85,8 +84,8 @@ export function DeliveryPanel({ outputData }: DeliveryPanelProps) {
                 <GitCommit className="w-4 h-4 text-text-tertiary" />
                 <span className="text-xs text-text-tertiary">Commit Hash</span>
               </div>
-              <code className="text-sm font-mono text-text-secondary">
-                {commitHash.slice(0, 8)}
+              <code className="text-sm font-mono text-text-secondary break-all">
+                {commitHash}
               </code>
             </div>
           </div>
@@ -103,7 +102,7 @@ export function DeliveryPanel({ outputData }: DeliveryPanelProps) {
         )}
 
         {/* PR 链接 */}
-        {prUrl ? (
+        {prCreated && prUrl ? (
           <div className="p-3 bg-bg-secondary rounded-lg border border-border-default">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -133,25 +132,6 @@ export function DeliveryPanel({ outputData }: DeliveryPanelProps) {
           </div>
         )}
 
-        {/* PR 创建状态 */}
-        <div className={`p-3 rounded-lg border ${
-          prCreated
-            ? 'bg-status-success/5 border-status-success/20'
-            : 'bg-status-warning/5 border-status-warning/20'
-        }`}>
-          <div className="flex items-center gap-2">
-            {prCreated ? (
-              <CheckCircle2 className="w-4 h-4 text-status-success" />
-            ) : (
-              <Clock className="w-4 h-4 text-status-warning" />
-            )}
-            <span className={`text-sm ${
-              prCreated ? 'text-status-success' : 'text-status-warning'
-            }`}>
-              {prCreated ? 'PR 创建成功' : 'PR 创建失败或未创建'}
-            </span>
-          </div>
-        </div>
       </div>
 
       {/* 变更统计 */}

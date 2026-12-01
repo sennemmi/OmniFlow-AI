@@ -6,7 +6,9 @@ SandboxManager - Docker 沙箱管理器
 """
 
 import asyncio
-import base64
+import json
+import shlex
+import tempfile
 import socket
 import time
 from dataclasses import dataclass, field
@@ -14,6 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from app.service.sandbox_workspace import (
+    ANY_VERSION, PROTECTED_SNAPSHOT, READ_FILE, WRITE_FILE, content_hash, is_read_only, workspace_path,
+)
 from app.core.logging import info, error, warning, set_pipeline_id
 
 
@@ -25,6 +30,11 @@ class SandboxInfo:
     port: int
     project_path: str
     started_at: datetime = field(default_factory=datetime.now)
+    baseline_commit: Optional[str] = None
+    protected_baseline: Optional[Dict[str, str]] = None
+    write_violations: set[str] = field(default_factory=set)
+    changes: Dict[str, dict] = field(default_factory=dict)
+    original_files: Dict[str, Optional[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -45,6 +55,7 @@ class SandboxManager:
 
     def __init__(self):
         self._sandboxes: Dict[int, SandboxInfo] = {}
+        self._file_locks: Dict[tuple[int, str], asyncio.Lock] = {}
         self._base_port = 19000
         self._network_name = "omniflow-sandbox"
         self._port_lock = asyncio.Lock()
@@ -213,6 +224,10 @@ class SandboxManager:
 
     # ==================== 预热池 ====================
 
+    @property
+    def pool_has_containers(self) -> bool:
+        return not self._pool.empty()
+
     async def init_pool(self, project_path: str) -> None:
         """
         启动时预热 Sandbox 池（在 lifespan.startup 中调用）
@@ -261,6 +276,7 @@ class SandboxManager:
                 cmd = [
                     "docker", "run", "--rm", "-d",
                     "--name", container_name,
+                    "--security-opt", "no-new-privileges",
                     "-p", f"{port}:8000",
                     "--memory", "1g",
                     "--cpus", "2",
@@ -286,16 +302,14 @@ class SandboxManager:
                     await self._stop_container(container_name)
                     continue
 
-                # 预加载项目代码
-                if project_path:
-                    copy_ok = await self._copy_project_to_container(container_name, project_path)
-                    if not copy_ok:
-                        error(f"预热池容器 {i} 项目代码复制失败，移除此容器")
-                        await self._stop_container(container_name)
-                        continue
+                try:
+                    baseline_commit = await self._load_project(container_name, project_path) if project_path else None
+                except Exception:
+                    await self._stop_container(container_name)
+                    raise
 
                 info(f"预热池容器就绪", index=i, container_id=container_id[:12], port=port)
-                await self._pool.put((container_name, container_id, port))
+                await self._pool.put((container_name, container_id, port, baseline_commit))
                 success_count += 1
 
             except Exception as e:
@@ -321,7 +335,7 @@ class SandboxManager:
             SandboxInfo: 沙箱信息
         """
         try:
-            pool_name, container_id, port = self._pool.get_nowait()
+            pool_name, container_id, port, baseline_commit = self._pool.get_nowait()
         except asyncio.QueueEmpty:
             info("预热池为空，回退到正常启动", pipeline_id=pipeline_id)
             return None  # 调用方应回退到 start()
@@ -344,44 +358,13 @@ class SandboxManager:
             await self._force_remove_container(pool_name)
             return None
 
-        # 【核心修复】创建临时目录、复制项目并设置路径
-        # 这样 DELIVERY 阶段在临时目录上执行 git 操作，不会动原始项目
-        import tempfile
-        import shutil
-        from app.core.config import settings
-
-        project_path = str(Path(settings.TARGET_PROJECT_PATH).resolve())
-        temp_dir = tempfile.mkdtemp(prefix=f"omniflow-sandbox-{pipeline_id}-")
-
-        try:
-            shutil.copytree(
-                project_path,
-                temp_dir,
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns(
-                    '.git', '__pycache__', '*.pyc', '.pytest_cache',
-                    'node_modules', '.venv', 'venv', '.env'
-                )
-            )
-        except Exception as e:
-            error(f"预热池复制项目代码到临时目录失败：{str(e)}")
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            await self._force_remove_container(new_name)
-            return None
-
-        sandbox_info = SandboxInfo(
-            container_id=container_id,
-            pipeline_id=pipeline_id,
-            port=port,
-            project_path=temp_dir  # 临时目录路径
-        )
+        sandbox_info = SandboxInfo(container_id, pipeline_id, port, "", baseline_commit=baseline_commit)
         self._sandboxes[pipeline_id] = sandbox_info
-
-        info("从预热池分配容器成功",
-             pipeline_id=pipeline_id,
-             container_id=container_id[:12],
-             pool_name=pool_name,
-             temp_dir=temp_dir)
+        try:
+            sandbox_info.protected_baseline = await self.protected_snapshot(pipeline_id)
+        except Exception:
+            await self.stop(pipeline_id)
+            raise
 
         # 异步补充池（后台补充一个新容器）
         asyncio.create_task(self._refill_pool())
@@ -402,6 +385,7 @@ class SandboxManager:
             cmd = [
                 "docker", "run", "--rm", "-d",
                 "--name", container_name,
+                    "--security-opt", "no-new-privileges",
                 "-p", f"{port}:8000",
                 "--memory", "1g", "--cpus", "2",
                 "--network", self._network_name,
@@ -423,10 +407,13 @@ class SandboxManager:
                 return
 
             project_path = str(Path(settings.TARGET_PROJECT_PATH).resolve())
-            if project_path and Path(project_path).exists():
-                await self._copy_project_to_container(container_name, project_path)
+            try:
+                baseline_commit = await self._load_project(container_name, project_path)
+            except Exception:
+                await self._stop_container(container_name)
+                raise
 
-            await self._pool.put((container_name, container_id, port))
+            await self._pool.put((container_name, container_id, port, baseline_commit))
             info(f"预热池补充完成", container_id=container_id[:12])
         except Exception as e:
             error(f"补充预热池失败: {str(e)}")
@@ -442,7 +429,7 @@ class SandboxManager:
         # 清理预热池中的容器
         while not self._pool.empty():
             try:
-                pool_name, container_id, port = self._pool.get_nowait()
+                pool_name, container_id, port, baseline_commit = self._pool.get_nowait()
                 await self._force_remove_container(pool_name)
                 self._release_port(port)
                 info(f"预热池容器已清理", container_name=pool_name)
@@ -494,6 +481,7 @@ class SandboxManager:
             cmd = [
                 "docker", "run", "--rm", "-d",
                 "--name", container_name,
+                    "--security-opt", "no-new-privileges",
                 "-p", f"{port}:8000",
                 "--memory", "1g",
                 "--cpus", "2",
@@ -550,29 +538,59 @@ class SandboxManager:
             # 【稳定化】等待 2 秒让容器入口进程完全就绪，减少 docker cp 时容器闪退的竞态窗口
             await asyncio.sleep(2)
 
-            # 【性能优化】如果不使用绑定挂载，使用 docker cp 复制代码到容器
-            if not use_bind_mount and project_path:
-                info("Copying project to container using docker cp", project_path=project_path)
-                copy_success = await self._copy_project_to_container(container_name, project_path)
-                if not copy_success:
-                    error("Failed to copy project to container")
-                    await self._stop_container(container_name)
-                    raise RuntimeError("Failed to copy project to container")
-                info("Project copied to container successfully")
-
-            # 创建沙箱信息
-            sandbox_info = SandboxInfo(
-                container_id=container_id,
-                pipeline_id=pipeline_id,
-                port=port,
-                project_path=project_path or ""
-            )
-
-            self._sandboxes[pipeline_id] = sandbox_info
+            baseline_commit = None
+            try:
+                if not use_bind_mount and project_path:
+                    baseline_commit = await self._load_project(container_name, project_path)
+                sandbox_info = SandboxInfo(
+                    container_id, pipeline_id, port, project_path or "", baseline_commit=baseline_commit
+                )
+                self._sandboxes[pipeline_id] = sandbox_info
+                if project_path:
+                    sandbox_info.protected_baseline = await self.protected_snapshot(pipeline_id)
+            except Exception:
+                self._sandboxes.pop(pipeline_id, None)
+                self._release_port(port)
+                await self._stop_container(container_name)
+                raise
             return sandbox_info
 
         finally:
             set_pipeline_id(None)
+
+    async def _load_project(self, container_name: str, project_path: str) -> Optional[str]:
+        """Load the tracked tree at one commit, retaining its identity for delivery."""
+        from app.service.git_provider import GitProviderService
+
+        git = GitProviderService(project_path, skip_validation=True)
+        head = await asyncio.to_thread(git._run_git_command, ["rev-parse", "--verify", "HEAD"], False)
+        baseline = head.stdout.strip() if head.success else None
+        if baseline:
+            with tempfile.TemporaryDirectory(prefix="omniflow-baseline-") as temp:
+                archive = str(Path(temp) / "project.tar")
+                await asyncio.to_thread(
+                    git._run_git_command, ["archive", "--format=tar", "-o", archive, baseline]
+                )
+                with open(archive, "rb") as stream:
+                    process = await asyncio.create_subprocess_exec(
+                        "docker", "exec", "-i", container_name, "tar", "--no-same-owner",
+                        "-xf", "-", "-C", "/workspace", stdin=stream,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    _, stderr = await process.communicate()
+                if process.returncode:
+                    raise RuntimeError(stderr.decode(errors="replace"))
+        elif not await self._copy_project_to_container(container_name, project_path):
+            raise RuntimeError("Failed to copy project to container")
+
+        process = await asyncio.create_subprocess_exec(
+            "docker", "exec", container_name, "chmod", "-R", "a+rX,go-w", "/workspace",
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode:
+            raise RuntimeError(stderr.decode(errors="replace"))
+        return baseline
 
     async def _copy_project_to_container(self, container_name: str, project_path: str, max_retries: int = 3) -> bool:
         """
@@ -732,6 +750,8 @@ class SandboxManager:
 
             if success:
                 del self._sandboxes[pipeline_id]
+                for key in [key for key in self._file_locks if key[0] == pipeline_id]:
+                    del self._file_locks[key]
                 info("Sandbox stopped successfully")
             else:
                 error("Failed to stop sandbox")
@@ -741,7 +761,10 @@ class SandboxManager:
         finally:
             set_pipeline_id(None)
 
-    async def exec(self, pipeline_id: int, cmd: str, timeout: int = 30) -> ExecResult:
+    async def exec(
+        self, pipeline_id: int, cmd: str, timeout: int = 30, *,
+        stdin: Optional[bytes] = None, unprivileged: bool = False,
+    ) -> ExecResult:
         """
         在沙箱中执行命令
 
@@ -767,28 +790,32 @@ class SandboxManager:
             info("Executing command", cmd=cmd[:50])
 
             # 构建 docker exec 命令
-            exec_cmd = [
-                "docker", "exec",
-                container_name,
-                "sh", "-c", cmd
-            ]
-
-            # 执行命令
+            exec_cmd = ["docker", "exec"]
+            if stdin is not None:
+                exec_cmd.append("-i")
+            if unprivileged:
+                exec_cmd.extend([
+                    "--user", "65534:65534", "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1",
+                    "-e", "PYTHONUSERBASE=/tmp/omniflow-python",
+                    "-e", "DATABASE_URL=sqlite+aiosqlite:////tmp/omniflow-preview.db",
+                ])
+            exec_cmd.extend([container_name, "sh", "-c", cmd])
             proc = await asyncio.create_subprocess_exec(
                 *exec_cmd,
+                stdin=asyncio.subprocess.PIPE if stdin is not None else None,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
             )
 
             try:
                 stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(),
+                    proc.communicate(stdin),
                     timeout=timeout
                 )
 
                 return ExecResult(
                     stdout=stdout.decode() if stdout else "",
-                    stderr=stderr.decode() if stderr else "",
+                    stderr=stderr.decode(errors="replace") if stderr else "",
                     exit_code=proc.returncode or 0
                 )
 
@@ -842,43 +869,102 @@ class SandboxManager:
     # ==================== 高级工具方法 ====================
 
     async def read_file(self, pipeline_id: int, path: str) -> str:
-        """
-        读取容器内 /workspace/{path} 的文件内容
-
-        Args:
-            pipeline_id: Pipeline ID
-            path: 文件路径（相对于 /workspace）
-
-        Returns:
-            str: 文件内容
-
-        Raises:
-            FileNotFoundError: 文件不存在或读取失败
-        """
-        result = await self.exec(pipeline_id, f"cat /workspace/{path}")
-        if result.exit_code != 0:
-            raise FileNotFoundError(result.stderr)
+        path = workspace_path(path)
+        cmd = shlex.join(["python", "-I", "-c", READ_FILE, f"/workspace/{path}"])
+        result = await self.exec(pipeline_id, cmd)
+        if result.exit_code == 44:
+            raise FileNotFoundError(path)
+        if result.exit_code:
+            raise OSError(result.stderr or f"Unable to read {path}")
         return result.stdout
 
     async def write_file(self, pipeline_id: int, path: str, content: str) -> bool:
-        """
-        将 content 写入容器内 /workspace/{path}
+        return (await self.write_verified(pipeline_id, path, content))["success"]
 
-        Args:
-            pipeline_id: Pipeline ID
-            path: 文件路径（相对于 /workspace）
-            content: 文件内容
+    async def write_verified(
+        self, pipeline_id: int, path: str, content: Optional[str], *, expected_hash=ANY_VERSION,
+    ) -> dict:
+        try:
+            path = workspace_path(path)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "blocked": True}
 
-        Returns:
-            bool: 是否写入成功
-        """
-        # 用 base64 传输内容避免引号转义问题
-        b64 = base64.b64encode(content.encode()).decode()
-        result = await self.exec(
-            pipeline_id,
-            f"echo {b64} | base64 -d > /workspace/{path}"
-        )
-        return result.exit_code == 0
+        sandbox = self.get_info(pipeline_id)
+        if is_read_only(path):
+            if sandbox:
+                sandbox.write_violations.add(path)
+            return {"success": False, "error": f"Read-only workspace path: {path}", "blocked": True}
+        if not sandbox:
+            return {"success": False, "error": "Sandbox not found"}
+
+        lock = self._file_locks.setdefault((pipeline_id, path), asyncio.Lock())
+        async with lock:
+            request = json.dumps({
+                "content": content,
+                "capture_original": path not in sandbox.changes,
+                "compare": expected_hash is not ANY_VERSION,
+                "expected_hash": None if expected_hash is ANY_VERSION else expected_hash,
+            }).encode("utf-8")
+            cmd = shlex.join(["python", "-I", "-c", WRITE_FILE, f"/workspace/{path}"])
+            result = await self.exec(pipeline_id, cmd, stdin=request)
+            if result.exit_code:
+                return {"success": False, "error": result.stderr or f"Write failed: {path}"}
+
+            try:
+                receipt = json.loads(result.stdout)
+                digest = None if content is None else content_hash(content)
+                if receipt["new_hash"] != digest or "old_hash" not in receipt:
+                    raise ValueError("Unexpected file hash")
+            except (TypeError, KeyError, ValueError):
+                return {"success": False, "error": f"Invalid verified write receipt for {path}"}
+            if "original" in receipt:
+                sandbox.original_files[path] = receipt.pop("original")
+            receipt["file_path"] = path
+            old_hash = sandbox.changes.get(path, receipt)["old_hash"]
+            if old_hash == receipt["new_hash"]:
+                sandbox.changes.pop(path, None)
+                sandbox.original_files.pop(path, None)
+            else:
+                sandbox.changes[path] = {
+                    **receipt, "old_hash": old_hash,
+                    "change_type": "add" if old_hash is None else "modify",
+                }
+            return {"success": True, **receipt}
+
+    async def protected_snapshot(self, pipeline_id: int) -> Dict[str, str]:
+        cmd = "cd /workspace && " + shlex.join(["python", "-I", "-c", PROTECTED_SNAPSHOT])
+        result = await self.exec(pipeline_id, cmd)
+        if result.exit_code:
+            raise OSError(result.stderr or "Unable to verify protected workspace files")
+        return json.loads(result.stdout)
+
+    def change_manifest(self, pipeline_id: int) -> List[dict]:
+        sandbox = self.get_info(pipeline_id)
+        if sandbox is None:
+            raise ValueError("Sandbox not found")
+        return [dict(sandbox.changes[path]) for path in sorted(sandbox.changes)]
+
+    async def restore_changes(self, pipeline_id: int, paths: List[str]) -> None:
+        sandbox = self.get_info(pipeline_id)
+        for path in paths:
+            change = sandbox.changes[path]
+            receipt = await self.write_verified(
+                pipeline_id, path, sandbox.original_files[path], expected_hash=change["new_hash"]
+            )
+            if not receipt["success"]:
+                raise OSError(f"Unable to restore {path}: {receipt['error']}")
+
+    async def install_dependency(self, pipeline_id: int, package: str) -> ExecResult:
+        from packaging.requirements import InvalidRequirement, Requirement
+
+        try:
+            requirement = Requirement(package)
+        except InvalidRequirement:
+            return ExecResult(stderr="Invalid Python package requirement", exit_code=1)
+        if requirement.url or requirement.marker:
+            return ExecResult(stderr="Use an index package name and version", exit_code=1)
+        args = ["python", "-m", "pip", "install", "--user", "--only-binary=:all:", "--quiet", str(requirement)]
+        return await self.exec(pipeline_id, "cd /tmp && " + shlex.join(args), timeout=120, unprivileged=True)
 
     async def exec_command(self, pipeline_id: int, cmd: str, timeout: int = 30) -> dict:
         """

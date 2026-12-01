@@ -241,7 +241,7 @@ export class SearchReplaceEngine {
     // 第1级：精确匹配
     if (original.includes(searchBlock)) {
       console.info('[SearchReplace] 第1级匹配成功: 精确匹配');
-      return original.replace(searchBlock, replaceBlock);
+      return original.replace(searchBlock, () => replaceBlock);
     }
     console.debug('[SearchReplace] 第1级匹配失败: 精确匹配未找到');
 
@@ -249,86 +249,31 @@ export class SearchReplaceEngine {
     const origNorm = original.replace(/\r\n/g, '\n');
     const searchNorm = searchBlock.replace(/\r\n/g, '\n');
     const replNorm = replaceBlock.replace(/\r\n/g, '\n');
-    if (origNorm.includes(searchNorm)) {
+    const normalizedOccurrences = origNorm.split(searchNorm).length - 1;
+    if (normalizedOccurrences > 1) return null;
+    if (normalizedOccurrences === 1) {
       console.info('[SearchReplace] 第2级匹配成功: 换行符归一化匹配');
       // 保留原始换行符格式：如果原始使用 \r\n，则替换后也用 \r\n
       const usesCRLF = original.includes('\r\n');
-      const result = origNorm.replace(searchNorm, replNorm);
+      const result = origNorm.replace(searchNorm, () => replNorm);
       return usesCRLF ? result.replace(/\n/g, '\r\n') : result;
     }
     console.debug('[SearchReplace] 第2级匹配失败: 换行符归一化匹配未找到');
 
     // 第3级：行级别宽松匹配（忽略首尾空格）
-    const cleanLines = (text: string): string[] =>
-      text
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line);
-
-    const origLinesClean = cleanLines(origNorm);
-    const searchLinesClean = cleanLines(searchNorm);
-    const replLines = replNorm.split('\n');
-
-    const searchLen = searchLinesClean.length;
-    if (searchLen > 0 && origLinesClean.length >= searchLen) {
-      console.debug(
-        `[SearchReplace] 第3级匹配: 清洗后原文件 ${origLinesClean.length} 行, 搜索块 ${searchLen} 行`
-      );
-      let matchFound = false;
-      for (let i = 0; i <= origLinesClean.length - searchLen; i++) {
-        const window = origLinesClean.slice(i, i + searchLen);
-        if (JSON.stringify(window) === JSON.stringify(searchLinesClean)) {
-          matchFound = true;
-          // 找到匹配，计算在原文件中的实际位置
-          const origLines = origNorm.split('\n');
-          let matchStart = 0;
-          let matchedCount = 0;
-
-          console.info(`[SearchReplace] 第3级匹配成功: 清洗后行索引 ${i}-${i + searchLen}`);
-
-          for (let j = 0; j < origLines.length; j++) {
-            if (origLines[j].trim() && matchedCount < i) {
-              matchedCount++;
-              if (matchedCount === i) {
-                matchStart = j;
-                break;
-              }
-            }
-          }
-
-          // 计算匹配结束位置
-          let matchEnd = matchStart;
-          matchedCount = 0;
-          for (let j = matchStart; j < origLines.length; j++) {
-            if (origLines[j].trim()) {
-              matchedCount++;
-              if (matchedCount === searchLen) {
-                matchEnd = j;
-                break;
-              }
-            }
-          }
-
-          console.info(
-            `[SearchReplace] 映射到原文件行号: ${matchStart + 1}-${matchEnd + 1} (共 ${origLines.length} 行)`
-          );
-
-          // 执行替换：保留原始缩进
-          const usesCRLF = original.includes('\r\n');
-          const newLines = [
-            ...origLines.slice(0, matchStart),
-            ...replLines,
-            ...origLines.slice(matchEnd + 1),
-          ];
-          const result = newLines.join('\n');
-          return usesCRLF ? result.replace(/\n/g, '\r\n') : result;
-        }
-      }
-      if (!matchFound) {
-        console.debug('[SearchReplace] 第3级匹配失败: 未找到匹配的清洗后代码块');
-      }
-    } else {
-      console.warn('[SearchReplace] 第3级匹配跳过: 搜索块为空或比原文件长');
+    const originalLines = origNorm.split('\n');
+    const candidates = originalLines.flatMap((value, index) => value.trim() ? [{ value: value.trim(), index }] : []);
+    const pattern = searchNorm.split('\n').map(line => line.trim()).filter(Boolean);
+    const matches: number[] = [];
+    for (let start = 0; pattern.length && start <= candidates.length - pattern.length; start++) {
+      if (pattern.every((line, offset) => candidates[start + offset].value === line)) matches.push(start);
+    }
+    if (matches.length > 1) return null;
+    if (matches.length === 1) {
+      const start = candidates[matches[0]].index;
+      const end = candidates[matches[0] + pattern.length - 1].index;
+      const lines = [...originalLines.slice(0, start), ...replNorm.split('\n'), ...originalLines.slice(end + 1)];
+      return lines.join(original.includes('\r\n') ? '\r\n' : '\n');
     }
 
     // 第4级：行号回退
@@ -345,7 +290,7 @@ export class SearchReplaceEngine {
           ...lines.slice(fallbackEnd),
         ];
         console.info(`[SearchReplace] 第4级匹配成功: fallback 行号替换 ${fallbackStart}-${fallbackEnd}`);
-        return newLines.join('\n');
+        return newLines.join(original.includes('\r\n') ? '\r\n' : '\n');
       } else {
         console.warn(
           `[SearchReplace] 第4级匹配失败: fallback 行号 ${fallbackStart}-${fallbackEnd} 超出范围 (文件共 ${totalLines} 行)`

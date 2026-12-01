@@ -14,12 +14,21 @@
 """
 
 import difflib
+import hashlib
+import os
+import tempfile
+from contextlib import suppress
+from threading import Lock
 from pathlib import Path
 from typing import Tuple, Optional, Dict, Any
 from dataclasses import dataclass
 
 from app.core.config import get_workspace_path
 from app.core.logging import error, info
+
+
+_file_content_write_lock = Lock()
+CONTENT_CONFLICT = 'Workspace file changed since it was read'
 
 
 @dataclass
@@ -164,98 +173,60 @@ def validate_file_path(
 
 
 def read_file_content(
-    file_path: str,
-    workspace: Optional[Path] = None
+    file_path: str, workspace: Optional[Path] = None
 ) -> Tuple[bool, str, Optional[str]]:
-    """
-    安全地读取文件内容
-
-    Args:
-        file_path: 文件路径
-        workspace: 工作目录，默认为 frontend
-
-    Returns:
-        Tuple[bool, str, Optional[str]]: (是否成功, 内容, 错误信息)
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-
-    logger.info(f"[DEBUG] read_file_content: file_path={repr(file_path)}")
-
-    # 验证路径
+    """Read UTF-8 without normalizing line endings so the digest covers exact bytes."""
     is_valid, error_msg = validate_file_path(file_path, workspace)
     if not is_valid:
-        logger.error(f"[DEBUG] 路径验证失败: {error_msg}")
         return False, "", error_msg
-
-    if workspace is None:
-        workspace = get_workspace_path("frontend")
-
     try:
-        # 【修复】不要调用 process_file_path，直接基于 workspace 解析路径
-        path = Path(file_path)
-        if path.is_absolute():
-            full_path = path
-        else:
-            full_path = workspace / path
+        root = workspace or get_workspace_path("frontend")
+        return True, (root / file_path).read_bytes().decode("utf-8"), None
+    except (OSError, UnicodeError) as exc:
+        return False, "", str(exc)
 
-        logger.info(f"[DEBUG] 读取文件: {full_path}")
 
-        if not full_path.exists():
-            logger.error(f"[DEBUG] 文件不存在: {full_path}")
-            return False, "", f"文件不存在: {file_path}"
-
-        content = full_path.read_text(encoding='utf-8')
-        logger.info(f"[DEBUG] 文件读取成功: {len(content)} 字符")
-        return True, content, None
-    except Exception as e:
-        logger.error(f"[DEBUG] 读取文件失败: {e}")
-        error(f"读取文件失败: {e}")
-        return False, "", f"读取文件失败: {e}"
+def file_content_hash(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def write_file_content(
     file_path: str,
     content: str,
-    workspace: Optional[Path] = None
+    workspace: Optional[Path] = None,
+    *,
+    expected_hash: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
-    """
-    安全地写入文件内容
-
-    Args:
-        file_path: 文件路径
-        content: 文件内容
-        workspace: 工作目录，默认为 frontend
-
-    Returns:
-        Tuple[bool, Optional[str]]: (是否成功, 错误信息)
-    """
-    # 验证路径
+    """Replace the file atomically, checking the caller's version before replacement."""
     is_valid, error_msg = validate_file_path(file_path, workspace)
     if not is_valid:
         return False, error_msg
 
-    if workspace is None:
-        workspace = get_workspace_path("frontend")
-
+    root = workspace or get_workspace_path("frontend")
+    target = (root / file_path).resolve()
+    temporary = None
     try:
-        # 【修复】直接基于 workspace 解析路径，不使用 process_file_path
-        path = Path(file_path)
-        if path.is_absolute():
-            full_path = path
-        else:
-            full_path = workspace / path
-
-        # 确保目录存在
-        full_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # 写入文件
-        full_path.write_text(content, encoding='utf-8')
-        info(f"文件写入成功: {file_path}, 大小: {len(content)} 字符")
+        encoded = content.encode("utf-8")
+        with _file_content_write_lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".omniflow-", delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(encoded)
+            try:
+                os.chmod(temporary, target.stat().st_mode)
+                if expected_hash is not None and hashlib.sha256(target.read_bytes()).hexdigest() != expected_hash:
+                    return False, CONTENT_CONFLICT
+            except FileNotFoundError:
+                if expected_hash is not None:
+                    return False, CONTENT_CONFLICT
+            os.replace(temporary, target)
         return True, None
-    except Exception as e:
-        error(f"写入文件失败: {e}")
-        return False, f"写入文件失败: {e}"
+    except (OSError, UnicodeError) as exc:
+        return False, str(exc)
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def create_diff_result(

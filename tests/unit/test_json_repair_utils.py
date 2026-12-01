@@ -45,8 +45,9 @@ def _try_fix_truncated_json_impl(text: str) -> Optional[str]:
     fixes = [
         lambda x: x.replace("'", '"'),
         lambda x: x.rstrip().rstrip(','),
-        lambda x: x + '}' if x.count('{') > x.count('}') else x,
-        lambda x: x + ']' if x.count('[') > x.count(']') else x,
+        lambda x: re.sub(r",\s*(?=[}\]])", "", x),
+        lambda x: x + "}" * (x.count("{") - x.count("}")),
+        lambda x: x + "]" * (x.count("[") - x.count("]")),
     ]
 
     for fix in fixes:

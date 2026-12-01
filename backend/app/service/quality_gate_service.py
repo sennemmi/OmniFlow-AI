@@ -399,14 +399,9 @@ class QualityGateService:
                     test_paths.append(f"backend/tests/ai_generated/{fp.split('/')[-1]}")
 
         # 如果没有测试文件，使用默认路径
-        if test_paths:
-            test_path_str = " ".join(test_paths)
-        else:
-            test_path_str = "backend/tests/ai_generated"
-
         result = await run_pytest_in_sandbox(
             pipeline_id=pipeline_id,
-            test_path=test_path_str,
+            test_path=test_paths or "backend/tests/ai_generated",
             timeout=120,
         )
 

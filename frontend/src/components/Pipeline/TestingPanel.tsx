@@ -1,7 +1,10 @@
 import { useState } from 'react';
-import { TestTube2, CheckCircle2, XCircle, AlertCircle, FileCode2, Terminal, ShieldCheck, Layers, FileSearch, AlertTriangle, Info } from 'lucide-react';
+import { TestTube2, CheckCircle2, XCircle, AlertCircle, FileCode2, Terminal, FileSearch, AlertTriangle, Info } from 'lucide-react';
 import { DiffViewer } from './DiffViewer';
 import { TestCaseEditor } from './TestCaseEditor';
+import type { PipelineStageOutput } from '@types';
+import { getTestingResult, getProtectedLayer } from '@utils/pipelineQuality';
+import { QualityGateDetails } from './QualityGateDetails';
 import { UserDecisionPanel } from './UserDecisionPanel';
 import { getLanguageFromPath } from '@utils/formatters';
 
@@ -12,104 +15,27 @@ import { getLanguageFromPath } from '@utils/formatters';
 // 【新增】展示 AI 审查报告
 // ============================================
 
-interface TestFile {
-  file_path: string;
-  content: string;
-}
-
-interface TestingResult {
-  test_generated?: boolean;
-  test_run_success?: boolean;
-  test_error?: string;
-  retry_count?: number;
-  summary?: string;
-  contract_check?: {
-    passed: boolean;
-    missing_symbols: string[];
-    total_symbols: number;
-  };
-  overall_success?: boolean;
-  test_run_layers?: Array<{
-    layer: string;
-    passed: boolean;
-    summary: string;
-    failed_tests: string[];
-  }>;
-}
-
-interface ReviewIssue {
-  severity: 'high' | 'medium' | 'low';
-  category: string;
-  description: string;
-  suggestion: string;
-  file_path?: string;
-  line_number?: number;
-}
-
-interface ReviewReport {
-  issues: ReviewIssue[];
-  overall_assessment: string;
-  summary: string;
-  improvement_suggestions: string[];
-  risk_level: 'high' | 'medium' | 'low';
-  approval_recommendation: 'approve' | 'approve_with_caution' | 'reject';
-}
-
 interface TestingPanelProps {
-  outputData?: Record<string, unknown>;
+  outputData?: PipelineStageOutput | null;
   pipelineId?: number;
+  onReview?: () => void;
+  canEdit?: boolean;
 }
 
-export function TestingPanel({ outputData, pipelineId }: TestingPanelProps) {
+export function TestingPanel({ outputData, pipelineId, onReview, canEdit = false }: TestingPanelProps) {
   const [selectedFileIndex, setSelectedFileIndex] = useState(0);
-
-  if (!outputData) {
-    return (
-      <div className="p-4 bg-bg-secondary rounded-xl text-text-tertiary text-sm">
-        暂无测试数据
-      </div>
-    );
+  const testingResult = getTestingResult(outputData);
+  if (!outputData || !testingResult) {
+    return <div className="p-4 bg-bg-secondary rounded-xl text-text-tertiary text-sm">暂无测试数据</div>;
   }
 
-  // 【修复】从多种可能的字段路径提取测试文件
-  const testFiles: TestFile[] = (() => {
-    // 1. 尝试从顶层 test_files 提取
-    const topLevelFiles = outputData.test_files as TestFile[] | undefined;
-    if (topLevelFiles && Array.isArray(topLevelFiles)) {
-      return topLevelFiles;
-    }
-
-    // 2. 尝试从 testing_result.test_files 提取
-    const testingResult = outputData.testing_result as Record<string, unknown> | undefined;
-    if (testingResult?.test_files && Array.isArray(testingResult.test_files)) {
-      return testingResult.test_files as TestFile[];
-    }
-
-    return [];
-  })();
-
-  // 【修复】从多种可能的字段路径提取测试结果
-  const testingResult: TestingResult = (() => {
-    // 1. 尝试从顶层 testing_result 提取
-    const topLevelResult = outputData.testing_result as TestingResult | undefined;
-    if (topLevelResult) {
-      return topLevelResult;
-    }
-
-    // 2. 从 outputData 直接提取相关字段
-    return {
-      test_generated: outputData.test_generated as boolean | undefined,
-      test_run_success: outputData.test_run_success as boolean | undefined,
-      test_error: outputData.test_error as string | undefined,
-      retry_count: outputData.retry_count as number | undefined,
-      summary: outputData.summary as string | undefined,
-    };
-  })();
-
+  const testFiles = outputData.test_files ?? testingResult.test_files ?? [];
+  const failure = testingResult.error ?? testingResult.test_error;
+  const protectedLayer = getProtectedLayer(testingResult);
   const currentTestFile = testFiles?.[selectedFileIndex];
 
   // 【新增】提取 AI 审查报告
-  const reviewReport: ReviewReport | undefined = outputData?.review_report as ReviewReport | undefined;
+  const reviewReport = outputData.review_report;
 
   // 获取风险等级对应的颜色
   const getRiskLevelColor = (riskLevel: string) => {
@@ -272,7 +198,7 @@ export function TestingPanel({ outputData, pipelineId }: TestingPanelProps) {
                   : testingResult.test_run_success
                   ? '✅ 所有测试通过'
                   : testingResult.test_generated
-                  ? '⚠️ 测试未通过'
+                  ? (testingResult.overall_success === undefined ? '测试已生成，等待执行' : '⚠️ 测试未通过')
                   : '❌ 未生成测试文件'}
               </h4>
               {testingResult.test_error && (
@@ -288,69 +214,7 @@ export function TestingPanel({ outputData, pipelineId }: TestingPanelProps) {
         </div>
       )}
 
-      {/* 契约检查结果 */}
-      {testingResult?.contract_check && (
-        <div className={`p-4 rounded-xl border ${
-          testingResult.contract_check.passed
-            ? 'bg-status-success/10 border-status-success/30'
-            : 'bg-status-error/10 border-status-error/30'
-        }`}>
-          <div className="flex items-start gap-3">
-            <ShieldCheck className={`w-5 h-5 flex-shrink-0 mt-0.5 ${
-              testingResult.contract_check.passed ? 'text-status-success' : 'text-status-error'
-            }`} />
-            <div className="flex-1">
-              <h4 className={`text-sm font-medium ${
-                testingResult.contract_check.passed ? 'text-status-success' : 'text-status-error'
-              }`}>
-                {testingResult.contract_check.passed
-                  ? `✅ 契约检查通过 (${testingResult.contract_check.total_symbols} 个符号)`
-                  : `❌ 契约检查失败 (${testingResult.contract_check.missing_symbols.length} 个符号未实现)`}
-              </h4>
-              {!testingResult.contract_check.passed && testingResult.contract_check.missing_symbols.length > 0 && (
-                <div className="mt-2 space-y-1">
-                  <p className="text-xs text-text-secondary">未实现的符号：</p>
-                  <ul className="text-xs text-status-error space-y-0.5">
-                    {testingResult.contract_check.missing_symbols.map((sym, idx) => (
-                      <li key={idx}>• {sym}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 分层测试详情 */}
-      {testingResult?.test_run_layers && testingResult.test_run_layers.length > 0 && (
-        <div className="p-4 bg-bg-secondary rounded-xl border border-border-default">
-          <div className="flex items-center gap-2 mb-3">
-            <Layers className="w-4 h-4 text-brand-primary" />
-            <h4 className="text-sm font-medium text-text-primary">分层测试结果</h4>
-          </div>
-          <div className="space-y-2">
-            {testingResult.test_run_layers.map((layer, idx) => (
-              <div key={idx} className={`flex items-center justify-between p-2 rounded-lg ${
-                layer.passed ? 'bg-status-success/10' : 'bg-status-error/10'
-              }`}>
-                <div className="flex items-center gap-2">
-                  {layer.passed ? (
-                    <CheckCircle2 className="w-4 h-4 text-status-success" />
-                  ) : (
-                    <XCircle className="w-4 h-4 text-status-error" />
-                  )}
-                  <span className="text-xs font-medium text-text-primary">{layer.layer}</span>
-                </div>
-                <span className={`text-xs ${layer.passed ? 'text-status-success' : 'text-status-error'}`}>
-                  {layer.passed ? '通过' : '失败'}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
+      <QualityGateDetails result={testingResult} />
       {/* 测试文件统计 */}
       {testFiles && testFiles.length > 0 && (
         <div className="flex items-center gap-2 p-3 bg-bg-secondary rounded-lg">
@@ -407,7 +271,7 @@ export function TestingPanel({ outputData, pipelineId }: TestingPanelProps) {
           )}
 
           {/* 测试用例编辑器 */}
-          {currentTestFile && pipelineId && (
+          {currentTestFile && pipelineId && canEdit && !protectedLayer && (
             <div className="pt-4 border-t border-border-default">
               <TestCaseEditor
                 pipelineId={pipelineId}
@@ -421,7 +285,7 @@ export function TestingPanel({ outputData, pipelineId }: TestingPanelProps) {
       )}
 
       {/* 失败日志 */}
-      {testingResult?.test_error && (
+      {(failure || testingResult.test_run_logs) && (
         <div className="space-y-2">
           <h4 className="text-sm font-medium text-text-primary flex items-center gap-2">
             <Terminal className="w-4 h-4 text-status-error" />
@@ -429,20 +293,14 @@ export function TestingPanel({ outputData, pipelineId }: TestingPanelProps) {
           </h4>
           <div className="p-3 bg-bg-secondary rounded-xl border border-status-error/30 max-h-48 overflow-y-auto">
             <pre className="text-xs text-status-error whitespace-pre-wrap font-mono">
-              {testingResult.test_error}
+              {failure || testingResult.test_run_logs}
             </pre>
           </div>
         </div>
       )}
 
-      {/* 【新增】测试失败时显示用户决策选项 */}
-      {pipelineId && testingResult && !testingResult.test_run_success && testingResult.test_generated && (
-        <UserDecisionPanel
-          pipelineId={pipelineId}
-          title="测试未通过"
-          message="当前测试未能完全通过，您可以选择以下操作："
-          suggestion="建议重试或完善需求说明"
-        />
+      {(protectedLayer || testingResult.requires_user_decision || failure) && (
+        <UserDecisionPanel protectedLayer={protectedLayer} onReview={onReview} />
       )}
     </div>
   );

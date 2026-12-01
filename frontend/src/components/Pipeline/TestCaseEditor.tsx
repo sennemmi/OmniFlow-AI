@@ -2,6 +2,7 @@ import { useState, useCallback } from 'react';
 import { Edit3, Play, X, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 import { apiPost } from '@utils/axios';
 import { useUIStore } from '@stores/uiStore';
+import type { LayerResult, TestingResult } from '@types';
 import { UserDecisionPanel } from './UserDecisionPanel';
 
 // ============================================
@@ -14,16 +15,16 @@ interface TestCaseEditorProps {
   initialContent: string;
   language?: string;
   onSave?: (newContent: string) => void;
-  onTestRun?: (success: boolean, result: any) => void;
+  onTestRun?: (success: boolean, result: OverrideTestResult) => void;
 }
 
-interface OverrideTestResult {
+interface OverrideTestResult extends Pick<TestingResult, 'contract_check' | 'protected_layer'> {
   test_run_success: boolean;
   message?: string;
   logs?: string;
   summary?: string;
   failed_tests?: string[];
-  layers?: Array<{ layer: string; passed: boolean; summary: string }>;
+  layers?: LayerResult[];
 }
 
 export function TestCaseEditor({
@@ -40,7 +41,8 @@ export function TestCaseEditor({
   const [lastResult, setLastResult] = useState<{
     success: boolean;
     message: string;
-    layers?: Array<{ layer: string; passed: boolean; summary: string }>;
+    protectedLayer?: 'defense' | 'regression';
+    layers?: LayerResult[];
   } | null>(null);
   const { addToast } = useUIStore();
 
@@ -79,6 +81,7 @@ export function TestCaseEditor({
 
       setLastResult({
         success: testRunSuccess,
+        protectedLayer: response.protected_layer ?? undefined,
         message,
         layers
       });
@@ -252,12 +255,7 @@ export function TestCaseEditor({
 
       {/* 【新增】测试失败时显示用户决策选项 */}
       {lastResult && !lastResult.success && (
-        <UserDecisionPanel
-          pipelineId={pipelineId}
-          title="用户修改的测试未通过"
-          message="您修改的测试用例未能通过测试，您可以选择以下操作："
-          suggestion="建议检查测试逻辑是否正确，或选择其他操作"
-        />
+        <UserDecisionPanel title="手动修改后的测试未通过" protectedLayer={lastResult.protectedLayer} />
       )}
     </div>
   );

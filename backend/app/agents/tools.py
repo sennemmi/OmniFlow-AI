@@ -507,11 +507,7 @@ class AgentTools:
             logger.info(f"[AgentTools] 安装依赖: {package_name}")
 
             # 在沙箱中执行 pip install
-            exec_result = await sandbox_manager.exec(
-                pipeline_id,
-                f"pip install {package_name} --quiet 2>&1",
-                timeout=120
-            )
+            exec_result = await sandbox_manager.install_dependency(pipeline_id, package_name)
 
             logs = exec_result.stdout + "\n" + exec_result.stderr
             success = exec_result.exit_code == 0
@@ -724,10 +720,6 @@ class AgentTools:
                     else:
                         await push_log(pipeline_id, "warning", f"⚠️ 工具 {tool_name} 执行失败: {result_data.get('error', '未知错误')}", stage="CODING")
 
-                # 【微提交】执行成功后自动 commit
-                if result_data.get("success") and pipeline_id:
-                    await self._micro_commit(pipeline_id, tool_name, arguments)
-
                 return result
             except Exception as e:
                 logger.error(f"[execute_tool] Error executing {tool_name}: {e}")
@@ -737,43 +729,6 @@ class AgentTools:
 
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
-    async def _micro_commit(self, pipeline_id: int, tool_name: str, arguments: Dict[str, Any]):
-        """每次成功的工具调用后自动微提交"""
-        try:
-            file_path = arguments.get("file_path", "unknown")
 
-            # 构建提交信息
-            if tool_name == "func_replace":
-                func_name = arguments.get("func_name", "")
-                commit_msg = f"micro: {tool_name} on {file_path} - func: {func_name}"
-            elif tool_name == "insert_after":
-                after_line = arguments.get("after_line", "")
-                commit_msg = f"micro: {tool_name} on {file_path} - after line: {after_line}"
-            elif tool_name == "delete_lines":
-                start_line = arguments.get("start_line", "")
-                end_line = arguments.get("end_line", "")
-                commit_msg = f"micro: {tool_name} on {file_path} - lines: {start_line}-{end_line}"
-            elif tool_name == "code_apply":
-                commit_msg = f"micro: {tool_name} on {file_path}"
-            else:
-                commit_msg = f"micro: {tool_name} on {file_path}"
-
-            # 在 Sandbox 中执行 git commit
-            result = await sandbox_manager.exec(
-                pipeline_id,
-                f'cd /workspace && git add -A && git commit -m "{commit_msg}" --allow-empty',
-                timeout=5
-            )
-
-            if result.exit_code == 0:
-                logger.info(f"[MicroCommit] {commit_msg}")
-            else:
-                logger.warning(f"[MicroCommit] 提交失败: {result.stderr}")
-
-        except Exception as e:
-            logger.warning(f"[MicroCommit] 微提交异常: {e}")
-
-
-# 便捷函数
 def get_agent_tools(project_path: str, file_service=None, pipeline_id: int = 0, agent_role: Optional[str] = None) -> AgentTools:
     return AgentTools(project_path, file_service=file_service, pipeline_id=pipeline_id, agent_role=agent_role)

@@ -14,6 +14,31 @@ import type {
 // ============================================
 // React DevTools 集成
 // ============================================
+interface Fiber {
+  type?: { name?: string; displayName?: string } | string;
+  return?: Fiber;
+  _debugOwner?: Fiber;
+  _debugSource?: { fileName?: string; lineNumber?: number; columnNumber?: number };
+  _debugStack?: { stack?: string };
+}
+
+type SourceLocation = { fileName: string; lineNumber: number; columnNumber: number };
+
+function parseLocation(value: string): SourceLocation | null {
+  const match = value.trim().match(/^(.+?):(\d+)(?::(\d+))?$/);
+  if (!match || Number(match[2]) < 1) return null;
+  const [, rawPath, line, column] = match;
+  let fileName = rawPath;
+  if (rawPath.startsWith(window.location.origin + '/')) {
+    const { pathname } = new URL(rawPath);
+    if (pathname.startsWith('/src/')) fileName = decodeURIComponent(pathname.slice(1));
+    else if (pathname.startsWith('/@fs/')) fileName = decodeURIComponent(pathname.slice(4)).replace(/^\/(?=[A-Za-z]:)/, '');
+    else return null;
+  }
+  if (!/\.[cm]?[jt]sx?$/i.test(fileName) || /[/\\]node_modules[/\\]/.test(fileName)) return null;
+  return { fileName, lineNumber: Number(line), columnNumber: Number(column ?? 0) };
+}
+
 class ReactSourceMapperClass implements IReactSourceMapper {
   /**
    * 检查 React DevTools 是否可用
@@ -34,8 +59,7 @@ class ReactSourceMapperClass implements IReactSourceMapper {
     const reactKey = keys.find(
       (key) =>
         key.startsWith('__reactFiber$') ||
-        key.startsWith('__reactInternalInstance$') ||
-        key.startsWith('_reactListening')
+        key.startsWith('__reactInternalInstance$')
     );
 
     if (reactKey) {
@@ -44,65 +68,44 @@ class ReactSourceMapperClass implements IReactSourceMapper {
     return null;
   }
 
-  /**
-   * 从 Fiber 节点获取组件名称
-   */
+  private *walkFiber(fiber: unknown): Generator<Fiber> {
+    if (!fiber || typeof fiber !== 'object') return;
+    const pending = [fiber as Fiber];
+    const visited = new Set<Fiber>();
+    while (pending.length) {
+      const node = pending.shift()!;
+      if (visited.has(node)) continue;
+      visited.add(node);
+      yield node;
+      if (node._debugOwner) pending.push(node._debugOwner);
+      if (node.return) pending.push(node.return);
+    }
+  }
+
   getComponentNameFromFiber(fiber: unknown): string | null {
-    if (!fiber) return null;
-
-    const f = fiber as Record<string, unknown>;
-
-    if (f.type && typeof f.type === 'object') {
-      const type = f.type as { name?: string; displayName?: string };
-      if (type.name) return type.name;
-      if (type.displayName) return type.displayName;
-    }
-
-    let current: unknown = fiber;
-    while (current) {
-      const c = current as Record<string, unknown>;
-      if (c.type && typeof c.type === 'object') {
-        const type = c.type as { name?: string; displayName?: string };
-        if (type.name) return type.name;
-        if (type.displayName) return type.displayName;
+    for (const node of this.walkFiber(fiber)) {
+      const type = node.type;
+      if (type && typeof type !== 'string') {
+        const name = type.displayName || type.name;
+        if (name) return name;
       }
-      current = c.return || c._debugOwner;
     }
-
     return null;
   }
 
-  /**
-   * 从 Fiber 节点获取源码位置
-   */
-  getSourceLocationFromFiber(fiber: unknown): { fileName: string; lineNumber: number; columnNumber: number } | null {
-    if (!fiber) return null;
-
-    const f = fiber as Record<string, unknown>;
-
-    if (f._debugSource && typeof f._debugSource === 'object') {
-      const source = f._debugSource as { fileName?: string; lineNumber?: number; columnNumber?: number };
-      return {
-        fileName: source.fileName || '',
-        lineNumber: source.lineNumber || 0,
-        columnNumber: source.columnNumber || 0,
-      };
-    }
-
-    let current: unknown = fiber;
-    while (current) {
-      const c = current as Record<string, unknown>;
-      if (c._debugSource && typeof c._debugSource === 'object') {
-        const source = c._debugSource as { fileName?: string; lineNumber?: number; columnNumber?: number };
-        return {
-          fileName: source.fileName || '',
-          lineNumber: source.lineNumber || 0,
-          columnNumber: source.columnNumber || 0,
-        };
+  getSourceLocationFromFiber(fiber: unknown): SourceLocation | null {
+    for (const node of this.walkFiber(fiber)) {
+      const source = node._debugSource;
+      if (source?.fileName && source.lineNumber && source.lineNumber > 0) {
+        return { fileName: source.fileName, lineNumber: source.lineNumber, columnNumber: source.columnNumber ?? 0 };
       }
-      current = c.return || c._debugOwner;
+      for (const frame of node._debugStack?.stack?.split('\n') ?? []) {
+        const url = frame.match(/https?:\/\/[^\s)]+:\d+:\d+/)?.[0];
+        if (!url || !url.startsWith(window.location.origin + '/')) continue;
+        const location = parseLocation(url.replace(/\?[^:]+(?=:\d+:\d+$)/, ''));
+        if (location) return location;
+      }
     }
-
     return null;
   }
 
@@ -151,74 +154,32 @@ class DOMClass implements IDOMUtils {
   getElementInfo(el: HTMLElement): ElementInfo {
     const rect = el.getBoundingClientRect();
 
-    // 首先尝试读取 vite-plugin-component-debugger 注入的属性
-    let sourceFile = el.getAttribute('data-source-file') || '';
-    let sourceLine = parseInt(el.getAttribute('data-source-line') || '0') || 0;
-    let sourceColumn = parseInt(el.getAttribute('data-source-column') || '0') || 0;
-    let sourceElement: HTMLElement = el;
-    let dataSource = ''; // 用于兼容旧格式
-
-    // 如果没有直接找到，尝试从父元素查找
-    if (!sourceFile) {
-      const closestWithSource = el.closest<HTMLElement>('[data-source-file]');
-      if (closestWithSource) {
-        sourceFile = closestWithSource.getAttribute('data-source-file') || '';
-        sourceLine = parseInt(closestWithSource.getAttribute('data-source-line') || '0') || 0;
-        sourceColumn = parseInt(closestWithSource.getAttribute('data-source-column') || '0') || 0;
-        sourceElement = closestWithSource;
-      }
-    }
-
-    // 兼容旧的 data-source-id/data-source 格式
-    if (!sourceFile) {
-      dataSource =
-        el.getAttribute('data-source-id') || el.getAttribute('data-source') || '';
-
-      if (!dataSource) {
-        const closestWithSource = el.closest<HTMLElement>('[data-source-id], [data-source]');
-        if (closestWithSource) {
-          dataSource =
-            closestWithSource.getAttribute('data-source-id') ||
-            closestWithSource.getAttribute('data-source') ||
-            '';
-          sourceElement = closestWithSource;
-        }
-      }
-
-      if (dataSource) {
-        const parts = dataSource.split(':');
-        if (parts.length >= 2) {
-          if (parts[0].length === 1 && parts[1].startsWith('\\')) {
-            sourceFile = parts[0] + ':' + parts[1];
-            sourceLine = parseInt(parts[2]) || 0;
-            sourceColumn = parseInt(parts[3]) || 0;
-          } else {
-            sourceFile = parts[0];
-            sourceLine = parseInt(parts[1]) || 0;
-            sourceColumn = parseInt(parts[2]) || 0;
-          }
-        }
-      }
-    }
-
-    const reactInfo = reactSourceMapper.getComponentInfo(el) ||
-                     reactSourceMapper.getComponentInfo(sourceElement);
-
-    let finalSourceFile = sourceFile;
-    let finalSourceLine = sourceLine;
-    let finalSourceColumn = sourceColumn;
+    let source: SourceLocation | null = null;
+    let reactInfo: ReactDebugInfo | null = null;
+    let fallback: SourceLocation | null = null;
+    let dataSource = '';
     let componentName = '';
-
-    if (reactInfo) {
-      if (reactInfo.componentName) {
-        componentName = reactInfo.componentName;
+    for (let node: HTMLElement | null = el; node; node = node.parentElement) {
+      if (!fallback) {
+        const info = reactSourceMapper.getComponentInfo(node);
+        reactInfo ??= info;
+        fallback = info?.sourceLocation ?? null;
       }
-      if (reactInfo.sourceLocation) {
-        finalSourceFile = reactInfo.sourceLocation.fileName || sourceFile;
-        finalSourceLine = reactInfo.sourceLocation.lineNumber || sourceLine;
-        finalSourceColumn = reactInfo.sourceLocation.columnNumber || sourceColumn;
+      const rawFile = node.getAttribute('data-source-file') || node.getAttribute('data-file');
+      const line = Number(node.getAttribute('data-source-line'));
+      const column = Number(node.getAttribute('data-source-column')) || 0;
+      const legacy = node.getAttribute('data-source-id') || node.getAttribute('data-source') || '';
+      componentName ||= node.getAttribute('data-component') || '';
+      const direct = rawFile && Number.isSafeInteger(line) && line > 0
+        ? parseLocation([rawFile, line, column].join(':')) : null;
+      source = direct || parseLocation(legacy);
+      if (source) {
+        dataSource = legacy;
+        break;
       }
     }
+    source ??= fallback;
+    componentName ||= reactInfo?.componentName || '';
 
     const props: Record<string, string> = {};
     if (el.attributes) {
@@ -242,9 +203,9 @@ class DOMClass implements IDOMUtils {
       selector: utils.getUniqueSelector(el),
       props,
       componentName,
-      sourceFile: finalSourceFile,
-      sourceLine: finalSourceLine,
-      sourceColumn: finalSourceColumn,
+      sourceFile: source?.fileName ?? '',
+      sourceLine: source?.lineNumber ?? 0,
+      sourceColumn: source?.columnNumber ?? 0,
       dataSource,
       dataComponent: el.getAttribute('data-component') || '',
       dataFile: el.getAttribute('data-file') || '',
@@ -417,7 +378,7 @@ class UtilsClass implements IUtils {
    */
   calculatePanelPosition(
     referenceRect: DOMRect,
-    _panel: HTMLElement
+    panel: HTMLElement
   ): { x: number; y: number } {
     const padding = 8;
     const viewportWidth = window.innerWidth;
@@ -426,8 +387,8 @@ class UtilsClass implements IUtils {
     let x = referenceRect.left;
     let y = referenceRect.bottom + padding;
 
-    const panelWidth = 320;
-    const panelHeight = 200;
+    const panelWidth = panel.offsetWidth || 320;
+    const panelHeight = panel.offsetHeight || 200;
 
     if (x + panelWidth > viewportWidth - padding) {
       x = referenceRect.right - panelWidth;
