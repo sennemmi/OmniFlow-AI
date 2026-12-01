@@ -162,6 +162,7 @@ async def lifespan(app: FastAPI):
     try:
         from app.service.sandbox_manager import sandbox_manager
         await sandbox_manager.cleanup_pool()
+        await sandbox_manager.cleanup_worktrees()
     except Exception as e:
         error(f"清理预热池失败: {str(e)}")
 

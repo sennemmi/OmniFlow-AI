@@ -15,7 +15,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.core.config import settings
 from app.core.database import get_session, async_session_factory
 from app.core.response import ResponseModel, success_response, error_response
-from app.core.sse_log_buffer import BufferedLog, subscribe, unsubscribe, push_log
+from app.core.sse_log_buffer import BufferedLog, listen_logs, push_log
 from app.core.logging import error, info, warning
 from app.service.pipeline import PipelineService
 
@@ -839,8 +839,7 @@ async def stream_pipeline_logs(
         return f"id: {entry.seq}\ndata: {entry.data}\n\n"
 
     async def event_generator():
-        buffer, queue, replay, gap = subscribe(pipeline_id, cursor)
-        try:
+        async with listen_logs(pipeline_id, cursor) as (reader, replay, gap):
             if gap:
                 yield f"event: replay-gap\ndata: {json.dumps({'first_available': replay[0].seq})}\n\n"
             for entry in replay:
@@ -860,7 +859,7 @@ async def stream_pipeline_logs(
                 while True:
                     timeout = SSE_TERMINAL_GRACE_SECONDS if terminal else SSE_HEARTBEAT_SECONDS
                     try:
-                        entry = await asyncio.wait_for(queue.get(), timeout=timeout)
+                        entry = await asyncio.wait_for(reader.get(), timeout=timeout)
                     except asyncio.TimeoutError:
                         if terminal:
                             yield "event: done\ndata: {}\n\n"
@@ -870,8 +869,6 @@ async def stream_pipeline_logs(
                     if entry is None:
                         return
                     yield frame(entry)
-        finally:
-            unsubscribe(buffer, queue)
 
     return StreamingResponse(
         event_generator(),

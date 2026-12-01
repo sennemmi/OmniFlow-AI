@@ -1,3 +1,4 @@
+import { HarnessMetrics } from '../components/Pipeline/HarnessMetrics';
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
@@ -807,6 +808,18 @@ function StageMetrics({ pipeline }: StageMetricsProps) {
         })}
       </div>
       
+      <div className="mt-3 space-y-3">
+        {pipeline.stages?.map((stage) => {
+          const summary = stage.output_data?.harness;
+          return summary && (
+            <div key={stage.id}>
+              <p className="mb-1 text-xs text-slate-500">{stageConfig[stage.name]?.label ?? stage.name}</p>
+              <HarnessMetrics summary={summary} runs={stage.output_data?.harness_trajectories} />
+            </div>
+          );
+        })}
+      </div>
+
       {/* 汇总统计 */}
       <div className="mt-3 pt-3 border-t border-slate-100 flex items-center gap-6">
         <div className="flex items-center gap-2">

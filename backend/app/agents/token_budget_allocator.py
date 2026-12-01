@@ -13,6 +13,7 @@ Token 预算分配器
 """
 
 import ast
+import json
 import logging
 from typing import Dict, List, Any, Tuple
 
@@ -42,6 +43,24 @@ def estimate_tokens(text: str, model_name: str = "gpt-4") -> int:
 # ============================================================
 # Token 预算分配器
 # ============================================================
+
+class ConversationBudget:
+    """Measure the serialized tool schema and conversation, including call arguments."""
+
+    def __init__(self, char_limit: int, token_limit: int, tools: list):
+        self.char_limit = char_limit
+        self.token_limit = token_limit
+        self.tool_schema = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+
+    def measure(self, messages: list) -> tuple[int, int]:
+        payload = self.tool_schema + json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+        # A local UTF-8 estimate keeps tool loops independent of encoding downloads.
+        return len(payload), (len(payload.encode("utf-8")) + 2) // 3
+
+    def exceeded(self, messages: list) -> bool:
+        chars, tokens = self.measure(messages)
+        return chars > self.char_limit or tokens > self.token_limit
+
 
 class TokenBudgetAllocator:
     """

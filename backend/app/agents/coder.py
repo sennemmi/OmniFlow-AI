@@ -1,13 +1,13 @@
 """
 编码 Agent
-基于 LangGraphAgent 实现，纯代码生成，不持有任何工具
+在沙箱中使用工具循环，兼容独立调用时的结构化代码生成
 
 职责：
 1. 分析 DesignerAgent 的技术方案
 2. 基于上游注入的文件内容生成代码变更
 3. 输出 JSON 格式的 search_block/replace_block 变更
 
-【改造】从 ToolUsingAgent 迁移到 LangGraphAgent
+沙箱模式下使用可校验的工具循环
 - 不再直接调用工具（glob/grep/read_file/replace_lines）
 - 所需文件内容由上游（ArchitectAgent）预读后注入到 state 中
 - 纯 LLM 生成，只输出 JSON 格式的变更描述
@@ -18,6 +18,7 @@ import json
 import logging
 from typing import Dict, Optional, Any, List
 
+from app.agents.tool_agent import ToolUsingAgent
 from app.agents.base import LangGraphAgent
 from app.agents.schemas import CoderOutput
 from app.agents.project_card_builder import ProjectCardBuilder, get_conventions_for_agent
@@ -25,12 +26,12 @@ from app.agents.project_card_builder import ProjectCardBuilder, get_conventions_
 logger = logging.getLogger(__name__)
 
 
-class CoderAgent(LangGraphAgent[CoderOutput]):
+class CoderAgent(ToolUsingAgent[CoderOutput]):
     """
     编码 Agent
 
     根据设计方案生成代码变更
-    继承 LangGraphAgent，纯代码生成，不持有任何工具
+    使用沙箱工具生成并校验代码
     所需文件内容由上游（ArchitectAgent）预读后注入到 state 中
     """
 
@@ -472,6 +473,14 @@ E2E 测试脚本会读取你的 JSON 输出并调用 _apply_coder_result 来实�
 {"files": [...], "summary": "..."}
 """
         
+        context = self._tool_context.get()
+        if context and context[0] is not None:
+            base_prompt = base_prompt.split("【新增工具 - code_apply", 1)[0] + """
+【沙箱工具】
+用 read_file、read_chunk 和 get_diagnostics 获取证据。code_apply 和 replace_lines 会实际写入沙箱，
+并返回写入凭证及诊断。用 run_check 复验，修正诊断后再返回最终 JSON。
+已经写入的文件由执行器读回并验证。files 只列尚未应用的补丁，summary 说明已完成的修改。
+"""
         return base_prompt
 
     def _build_interface_specs_section(self, design_output: Dict[str, Any]) -> str:
@@ -766,18 +775,23 @@ def hello():
 
         return CoderOutput(**output)
 
+    async def execute(self, pipeline_id, stage_name, initial_state):
+        if self._tool_context.get() is None:
+            return await LangGraphAgent.execute(self, pipeline_id, stage_name, initial_state)
+        return await super().execute(pipeline_id, stage_name, initial_state)
+
     async def generate_code(
         self,
         design_output: Dict[str, Any],
         pipeline_id: Optional[int] = None,
         error_context: Optional[str] = None,
-        injected_files: Optional[Dict[str, str]] = None
+        injected_files: Optional[Dict[str, str]] = None,
+        file_service=None,
     ) -> Dict[str, Any]:
         """
         根据设计方案生成代码
 
-        【改造】CoderAgent 现在是纯代码生成器，不直接调用工具
-        所需文件内容由上游（ArchitectAgent）预读后通过 injected_files 注入
+        沙箱调用使用工具循环，独立调用返回待应用的代码变更。
 
         Args:
             design_output: DesignerAgent 的输出内容（包含 affected_files 列表）
@@ -807,11 +821,12 @@ def hello():
             "injected_files": injected_files or {}  # 【核心】上游注入的文件内容
         }
 
-        result = await self.execute(
-            pipeline_id=pipeline_id or 0,
-            stage_name="CODING",
-            initial_state=initial_state
-        )
+        from contextlib import nullcontext
+
+        with self.tool_context(file_service) if file_service is not None else nullcontext():
+            result = await self.execute(
+                pipeline_id=pipeline_id or 0, stage_name="CODING", initial_state=initial_state
+            )
 
         if result.get("success"):
             output_files = result.get("output", {}).get("files", [])
@@ -853,6 +868,8 @@ def hello():
                     if pipeline_id:
                         await push_log(pipeline_id, "error", error_msg, stage="CODING")
                     return {
+                        **result,
+                        **result,
                         "success": False,
                         "error": error_msg,
                         "output": result.get("output")
@@ -869,6 +886,8 @@ def hello():
                     if pipeline_id:
                         await push_log(pipeline_id, "error", error_msg, stage="CODING")
                     return {
+                        **result,
+                        **result,
                         "success": False,
                         "error": error_msg,
                         "output": result.get("output")

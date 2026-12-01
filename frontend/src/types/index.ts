@@ -127,8 +127,27 @@ export interface PipelineDeliveryInfo extends DeliveryOutput {
   diff_summary?: string | null;
 }
 
+export interface HarnessTrajectory {
+  tool_calls_count: number;
+  parallel_read_batches: number;
+  compaction_count: number;
+  diagnostics_runs: number;
+  cached_tokens: number;
+  input_tokens: number;
+  wall_time_ms: number;
+  first_pass_success: boolean | null;
+}
+
+export interface HarnessSummary extends Omit<HarnessTrajectory, 'first_pass_success'> {
+  runs: number;
+  checked_runs: number;
+  first_pass_successes: number;
+}
+
 export interface PipelineStageOutput extends TestingResult, DeliveryOutput, Record<string, unknown> {
   testing_result?: TestingResult;
+  harness?: HarnessSummary;
+  harness_trajectories?: HarnessTrajectory[];
   coder_output?: { files?: ChangedFile[]; summary?: string };
   multi_agent_output?: { files?: ChangedFile[]; summary?: string };
   files?: ChangedFile[];
@@ -224,7 +243,8 @@ export interface SystemStats {
   running_pipelines: number;
   completed_pipelines: number;
   failed_pipelines: number;
-  avg_duration: number;
+  avg_duration: number | null;
+  harness?: HarnessSummary;
 }
 
 // ---------- 审批类型 ----------

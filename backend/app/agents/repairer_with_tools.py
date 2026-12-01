@@ -572,6 +572,7 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
         )
 
         all_files_modified = []
+        trajectories = []
 
         # 【依赖安装跟踪】记录已安装的依赖及其次数
         installed_packages: Dict[str, int] = {}
@@ -654,6 +655,8 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
                     stage_name=stage_name,
                     initial_state=state
                 )
+                if result.get("harness_trajectory"):
+                    trajectories.append(result["harness_trajectory"])
 
                 # 检查是否是 LLM 返回空内容导致的失败
                 error_msg = result.get("error", "")
@@ -701,10 +704,13 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
                 return result
 
             output = result.get("output", {})
-            files_modified = output.get("files", [])
+            applied = result.get("tool_written_files", [])
+            applied_paths = {file["file_path"] for file in applied}
+            files_modified = [file for file in output.get("files", []) if file["file_path"] not in applied_paths]
+            all_files_modified.extend(applied)
 
             # 写入修复到沙箱，并检测文件内容是否变化
-            files_actually_changed = False
+            files_actually_changed = bool(applied)
 
             if file_service and files_modified:
                 from app.utils.file_operation_utils import merge_and_write_files
@@ -715,7 +721,7 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
                 if failures:
                     logger.warning("Repair writes failed: %s", failures)
                     return {"success": False, "error": "; ".join(failures), "output": {"files": all_files_modified}}
-                files_actually_changed = any(file["old_hash"] != file["new_hash"] for file in written)
+                files_actually_changed |= any(file["old_hash"] != file["new_hash"] for file in written)
 
             # 【修复3】检测是否陷入死循环（文件内容未变化）
             if not files_actually_changed and files_modified:
@@ -753,7 +759,8 @@ class RepairerAgentWithTools(ToolUsingAgent[CoderOutput]):
                         "rounds": round_num + 1,
                         "installed_packages": list(installed_packages.keys())
                     },
-                    "test_result": test_result
+                    "test_result": test_result,
+                    "harness_trajectories": trajectories,
                 }
             else:
                 # 测试失败，准备下一轮

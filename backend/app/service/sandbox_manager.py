@@ -16,7 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from app.core.config import settings
 from app.service.sandbox_workspace import (
+    WorkspaceCheckout,
     ANY_VERSION, PROTECTED_SNAPSHOT, READ_FILE, WRITE_FILE, content_hash, is_read_only, workspace_path,
 )
 from app.core.logging import info, error, warning, set_pipeline_id
@@ -32,6 +34,7 @@ class SandboxInfo:
     started_at: datetime = field(default_factory=datetime.now)
     baseline_commit: Optional[str] = None
     protected_baseline: Optional[Dict[str, str]] = None
+    checkout: Optional[WorkspaceCheckout] = None
     write_violations: set[str] = field(default_factory=set)
     changes: Dict[str, dict] = field(default_factory=dict)
     original_files: Dict[str, Optional[str]] = field(default_factory=dict)
@@ -303,13 +306,15 @@ class SandboxManager:
                     continue
 
                 try:
-                    baseline_commit = await self._load_project(container_name, project_path) if project_path else None
+                    baseline_commit, checkout = (
+                        await self._load_project(container_name, project_path) if project_path else (None, None)
+                    )
                 except Exception:
                     await self._stop_container(container_name)
                     raise
 
                 info(f"预热池容器就绪", index=i, container_id=container_id[:12], port=port)
-                await self._pool.put((container_name, container_id, port, baseline_commit))
+                await self._pool.put((container_name, container_id, port, baseline_commit, checkout))
                 success_count += 1
 
             except Exception as e:
@@ -335,7 +340,7 @@ class SandboxManager:
             SandboxInfo: 沙箱信息
         """
         try:
-            pool_name, container_id, port, baseline_commit = self._pool.get_nowait()
+            pool_name, container_id, port, baseline_commit, checkout = self._pool.get_nowait()
         except asyncio.QueueEmpty:
             info("预热池为空，回退到正常启动", pipeline_id=pipeline_id)
             return None  # 调用方应回退到 start()
@@ -353,12 +358,16 @@ class SandboxManager:
             if rename_proc.returncode != 0:
                 error(f"重命名容器失败: {stderr.decode()}")
                 await self._force_remove_container(pool_name)
+                await self._close_checkout(checkout)
+                self._release_port(port)
                 return None
         except Exception:
             await self._force_remove_container(pool_name)
+            await self._close_checkout(checkout)
+            self._release_port(port)
             return None
 
-        sandbox_info = SandboxInfo(container_id, pipeline_id, port, "", baseline_commit=baseline_commit)
+        sandbox_info = SandboxInfo(container_id, pipeline_id, port, "", baseline_commit=baseline_commit, checkout=checkout)
         self._sandboxes[pipeline_id] = sandbox_info
         try:
             sandbox_info.protected_baseline = await self.protected_snapshot(pipeline_id)
@@ -408,12 +417,12 @@ class SandboxManager:
 
             project_path = str(Path(settings.TARGET_PROJECT_PATH).resolve())
             try:
-                baseline_commit = await self._load_project(container_name, project_path)
+                baseline_commit, checkout = await self._load_project(container_name, project_path)
             except Exception:
                 await self._stop_container(container_name)
                 raise
 
-            await self._pool.put((container_name, container_id, port, baseline_commit))
+            await self._pool.put((container_name, container_id, port, baseline_commit, checkout))
             info(f"预热池补充完成", container_id=container_id[:12])
         except Exception as e:
             error(f"补充预热池失败: {str(e)}")
@@ -429,8 +438,9 @@ class SandboxManager:
         # 清理预热池中的容器
         while not self._pool.empty():
             try:
-                pool_name, container_id, port, baseline_commit = self._pool.get_nowait()
+                pool_name, container_id, port, baseline_commit, checkout = self._pool.get_nowait()
                 await self._force_remove_container(pool_name)
+                await self._close_checkout(checkout)
                 self._release_port(port)
                 info(f"预热池容器已清理", container_name=pool_name)
             except Exception as e:
@@ -440,11 +450,23 @@ class SandboxManager:
         self._pool_initialized = False
         info("预热池清理完成")
 
+    async def cleanup_worktrees(self) -> None:
+        """Release host checkouts on shutdown after the container has its own copy."""
+        for sandbox in tuple(self._sandboxes.values()):
+            try:
+                await self._close_checkout(sandbox.checkout)
+            except Exception as exc:
+                warning(f"Worktree cleanup failed: {exc}", pipeline_id=sandbox.pipeline_id)
+            else:
+                sandbox.checkout = None
+
     async def start(
         self,
         pipeline_id: int,
         project_path: Optional[str] = None,
-        use_bind_mount: bool = False
+        use_bind_mount: bool = False,
+        *,
+        baseline: str | None = None,
     ) -> SandboxInfo:
         """
         启动沙箱容器
@@ -457,6 +479,8 @@ class SandboxManager:
         Returns:
             SandboxInfo: 沙箱信息
         """
+        if baseline is not None and (not project_path or use_bind_mount):
+            raise ValueError("A pinned baseline requires a project copy")
         set_pipeline_id(pipeline_id)
 
         try:
@@ -464,8 +488,16 @@ class SandboxManager:
 
             # 检查是否已存在
             if pipeline_id in self._sandboxes:
+                current = self._sandboxes[pipeline_id]
+                if baseline is not None:
+                    from app.service.git_provider import GitProviderService
+
+                    git = GitProviderService(project_path, skip_validation=True)
+                    resolved = await asyncio.to_thread(git.resolve_baseline, baseline)
+                    if current.baseline_commit != resolved:
+                        raise ValueError("The active sandbox uses a different baseline")
                 info("Sandbox already exists", pipeline_id=pipeline_id)
-                return self._sandboxes[pipeline_id]
+                return current
 
             # 强制清理可能存在的残留容器
             await self._force_remove_container(container_name)
@@ -538,59 +570,87 @@ class SandboxManager:
             # 【稳定化】等待 2 秒让容器入口进程完全就绪，减少 docker cp 时容器闪退的竞态窗口
             await asyncio.sleep(2)
 
-            baseline_commit = None
+            baseline_commit = checkout = None
             try:
                 if not use_bind_mount and project_path:
-                    baseline_commit = await self._load_project(container_name, project_path)
+                    baseline_commit, checkout = await self._load_project(container_name, project_path, baseline)
                 sandbox_info = SandboxInfo(
-                    container_id, pipeline_id, port, project_path or "", baseline_commit=baseline_commit
+                    container_id, pipeline_id, port, project_path or "",
+                    baseline_commit=baseline_commit, checkout=checkout,
                 )
                 self._sandboxes[pipeline_id] = sandbox_info
                 if project_path:
                     sandbox_info.protected_baseline = await self.protected_snapshot(pipeline_id)
-            except Exception:
+            except BaseException:
                 self._sandboxes.pop(pipeline_id, None)
                 self._release_port(port)
                 await self._stop_container(container_name)
+                await self._close_checkout(checkout)
                 raise
             return sandbox_info
 
         finally:
             set_pipeline_id(None)
 
-    async def _load_project(self, container_name: str, project_path: str) -> Optional[str]:
-        """Load the tracked tree at one commit, retaining its identity for delivery."""
-        from app.service.git_provider import GitProviderService
+    @staticmethod
+    async def _close_checkout(checkout: WorkspaceCheckout | None) -> None:
+        if checkout is not None:
+            await asyncio.to_thread(checkout.close)
+
+    async def _load_project(
+        self, container_name: str, project_path: str, revision: str | None = None,
+    ) -> tuple[str | None, WorkspaceCheckout | None]:
+        """Import the pinned tree and keep the task-owned checkout until teardown."""
+        from app.service.git_provider import GitProviderError, GitProviderService
 
         git = GitProviderService(project_path, skip_validation=True)
-        head = await asyncio.to_thread(git._run_git_command, ["rev-parse", "--verify", "HEAD"], False)
-        baseline = head.stdout.strip() if head.success else None
-        if baseline:
-            with tempfile.TemporaryDirectory(prefix="omniflow-baseline-") as temp:
-                archive = str(Path(temp) / "project.tar")
-                await asyncio.to_thread(
-                    git._run_git_command, ["archive", "--format=tar", "-o", archive, baseline]
-                )
-                with open(archive, "rb") as stream:
-                    process = await asyncio.create_subprocess_exec(
-                        "docker", "exec", "-i", container_name, "tar", "--no-same-owner",
-                        "-xf", "-", "-C", "/workspace", stdin=stream,
-                        stderr=asyncio.subprocess.PIPE,
+        try:
+            baseline = await asyncio.to_thread(git.resolve_baseline, revision)
+        except GitProviderError:
+            if revision is not None or (Path(project_path) / ".git").exists():
+                raise
+            baseline = None
+        checkout = None
+        try:
+            if baseline and settings.SANDBOX_GIT_WORKTREE:
+                creation = asyncio.create_task(asyncio.to_thread(WorkspaceCheckout, git, baseline))
+                try:
+                    checkout = await asyncio.shield(creation)
+                except asyncio.CancelledError:
+                    checkout = await creation
+                    raise
+                git = GitProviderService(str(checkout.path), skip_validation=True)
+            if baseline:
+                # git archive preserves commit bytes independently of checkout filters
+                # and excludes host-side .git/worktree metadata from the container.
+                with tempfile.TemporaryDirectory(prefix="omniflow-baseline-") as temp:
+                    archive = str(Path(temp) / "project.tar")
+                    await asyncio.to_thread(
+                        git._run_git_command, ["archive", "--format=tar", "-o", archive, baseline]
                     )
-                    _, stderr = await process.communicate()
-                if process.returncode:
-                    raise RuntimeError(stderr.decode(errors="replace"))
-        elif not await self._copy_project_to_container(container_name, project_path):
-            raise RuntimeError("Failed to copy project to container")
+                    with open(archive, "rb") as stream:
+                        process = await asyncio.create_subprocess_exec(
+                            "docker", "exec", "-i", container_name, "tar", "--no-same-owner",
+                            "-xf", "-", "-C", "/workspace", stdin=stream,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        _, stderr = await process.communicate()
+                    if process.returncode:
+                        raise RuntimeError(stderr.decode(errors="replace"))
+            elif not await self._copy_project_to_container(container_name, project_path):
+                raise RuntimeError("Failed to copy project to container")
 
-        process = await asyncio.create_subprocess_exec(
-            "docker", "exec", container_name, "chmod", "-R", "a+rX,go-w", "/workspace",
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await process.communicate()
-        if process.returncode:
-            raise RuntimeError(stderr.decode(errors="replace"))
-        return baseline
+            process = await asyncio.create_subprocess_exec(
+                "docker", "exec", container_name, "chmod", "-R", "a+rX,go-w", "/workspace",
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await process.communicate()
+            if process.returncode:
+                raise RuntimeError(stderr.decode(errors="replace"))
+            return baseline, checkout
+        except BaseException:
+            await self._close_checkout(checkout)
+            raise
 
     async def _copy_project_to_container(self, container_name: str, project_path: str, max_retries: int = 3) -> bool:
         """
@@ -749,6 +809,7 @@ class SandboxManager:
                 success = await self._stop_container(container_name)
 
             if success:
+                await self._close_checkout(sandbox_info.checkout)
                 del self._sandboxes[pipeline_id]
                 for key in [key for key in self._file_locks if key[0] == pipeline_id]:
                     del self._file_locks[key]

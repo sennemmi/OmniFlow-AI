@@ -1,3 +1,4 @@
+import { HarnessMetrics } from '../components/Pipeline/HarnessMetrics';
 import { useState } from 'react';
 import {
   Clock,
@@ -89,6 +90,8 @@ export function Analytics() {
       </div>
 
       {/* 核心指标卡片 */}
+      {!!stats?.harness?.runs && <HarnessMetrics summary={stats.harness} />}
+
       <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-4">
         <MetricCard
           title="总流水线"

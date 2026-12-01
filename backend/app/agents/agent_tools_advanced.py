@@ -5,12 +5,16 @@ AgentTools 高级工具：read_chunk / grep_ast / semantic_search
 """
 
 import ast
+import asyncio
 import json
 import logging
 import re
+import shlex
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
+from app.service.diagnostics_service import local_workspace_file
+from app.service.sandbox_workspace import workspace_path
 from app.service.tree_sitter_utils import (
     get_parser,
     find_symbol_node,
@@ -37,7 +41,7 @@ class AgentToolsAdvanced:
     def _read_content(self, file_path: str) -> tuple:
         """读取文件内容，支持本地和沙盒模式"""
         # 保持原始路径格式传给 file_service（它内部会处理 backend/ 前缀）
-        original_path = file_path
+        original_path = workspace_path(file_path)
 
         if self._sandbox_mode and self._file_service:
             import asyncio
@@ -59,8 +63,8 @@ class AgentToolsAdvanced:
             except Exception as e:
                 return None, str(e)
         else:
-            clean_path = file_path.replace("backend/", "").lstrip("/")
-            full_path = Path(self.project_path) / clean_path
+            clean_path = original_path.removeprefix("backend/")
+            full_path = local_workspace_file(Path(self.project_path).resolve(), clean_path)
             if not full_path.exists():
                 return None, f"文件不存在: {clean_path}"
             return full_path.read_text(encoding="utf-8", errors="replace"), None
@@ -215,8 +219,9 @@ class AgentToolsAdvanced:
 
     def _list_files(self, search_path: str) -> List[Path]:
         """列出搜索路径下的所有支持文件，兼容本地和沙盒模式"""
-        clean_path = search_path.replace("backend/", "").lstrip("/")
-        base = Path(self.project_path) / clean_path
+        relative = workspace_path(search_path) if search_path != "." else ""
+        root = Path(self.project_path).resolve()
+        base = local_workspace_file(root, relative.removeprefix("backend/")) if relative else root
 
         if not self._sandbox_mode:
             if not base.exists():
@@ -230,7 +235,7 @@ class AgentToolsAdvanced:
                 target_files = [base]
             return [
                 p for p in target_files
-                if not any(part in {"__pycache__", ".git", "venv", "node_modules"} for part in p.parts)
+                if p.resolve() == p and not any(part in {"__pycache__", ".git", "venv", "node_modules"} for part in p.parts)
             ]
 
         # sandbox 模式：使用 find 命令获取文件列表
@@ -239,8 +244,8 @@ class AgentToolsAdvanced:
         from app.service.sandbox_manager import sandbox_manager
 
         WORKSPACE_ROOT = "/workspace"
-        sandbox_path = f"{WORKSPACE_ROOT}/{clean_path}" if clean_path else WORKSPACE_ROOT
-        cmd = f"find {sandbox_path} -type f \\( -name '*.py' -o -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' \\) 2>/dev/null | sort"
+        sandbox_path = f"{WORKSPACE_ROOT}/" + (workspace_path(relative, backend_relative=True) if relative else "backend")
+        cmd = f"find {shlex.quote(sandbox_path)} -type f \\( -name '*.py' -o -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' \\) 2>/dev/null | sort"
 
         try:
             try:
@@ -273,11 +278,10 @@ class AgentToolsAdvanced:
         import concurrent.futures
         from app.service.sandbox_manager import sandbox_manager
 
-        escaped = pattern.replace("'", "'\\''")
         cmd = (
             f"grep -rl --include='*.py' --include='*.ts' --include='*.tsx' "
             f"--include='*.js' --include='*.jsx' "
-            f"-F -e '{escaped}' {sandbox_root} 2>/dev/null | head -30"
+            f"-F -e {shlex.quote(pattern)} -- {shlex.quote(sandbox_root)} 2>/dev/null | head -30"
         )
         try:
             try:
@@ -298,7 +302,7 @@ class AgentToolsAdvanced:
             if exec_result.exit_code == 0:
                 for line in exec_result.stdout.strip().split("\n"):
                     if line:
-                        rel = line.replace(f"{sandbox_root}/", "").replace(sandbox_root, "").replace("\\", "/")
+                        rel = line.removeprefix("/workspace/")
                         if rel:
                             matched.add(rel)
             return matched
@@ -322,8 +326,8 @@ class AgentToolsAdvanced:
             # 【优化】sandbox 模式下用 grep -rl 预过滤，避免逐文件 cat
             prefilter_set: Optional[set] = None
             if self._sandbox_mode and search_type != "text":
-                clean_path = search_path.replace("backend/", "").lstrip("/")
-                sandbox_root = f"/workspace/{clean_path}" if clean_path else "/workspace"
+                relative = workspace_path(search_path, backend_relative=True) if search_path != "." else "backend"
+                sandbox_root = f"/workspace/{relative}"
                 prefilter_set = self._prefilter_files_sandbox(sandbox_root, pattern)
 
             for src_file in target_files:
@@ -469,12 +473,25 @@ class AgentToolsAdvanced:
         top_k: int = 5,
     ) -> str:
         try:
-            from app.service.code_indexer import get_indexer
+            if self._sandbox_mode:
+                from app.agents.agent_tools_core import AgentToolsCore
 
-            indexer = await get_indexer(str(self.project_path), include_tests=False)
-            indexer.build_index()
+                terms = re.findall(r"\w+", query)[:8]
+                if not terms:
+                    return json.dumps({"retrieval_mode": "workspace_keyword", "matches": []})
+                core = AgentToolsCore(self.project_path, file_service=self._file_service)
+                found = json.loads(await asyncio.to_thread(
+                    core.grep, "|".join(re.escape(term) for term in terms), "", top_k,
+                ))
+                return json.dumps({**found, "retrieval_mode": "workspace_keyword"}, ensure_ascii=False)
 
-            search_result_str = await indexer.semantic_search(query, top_k=top_k)
+            from app.service.code_indexer import get_indexer, get_indexer_lock
+
+            path = str(self.project_path)
+            async with get_indexer_lock(path, include_tests=False):
+                indexer = await get_indexer(path, include_tests=False)
+                await asyncio.to_thread(indexer.build_index)
+                search_result_str = await indexer.semantic_search(query, top_k=top_k)
 
             if "--- 相关代码片段" in search_result_str:
                 chunks = []

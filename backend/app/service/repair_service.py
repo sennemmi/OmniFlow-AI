@@ -324,7 +324,7 @@ class RepairService:
             repair_result = await repairer.execute_with_tools(
                 pipeline_id=pipeline_id,
                 stage_name="REPAIR",
-                fix_order=fix_order,
+                fix_order={**fix_order, "interface_specs": design_output.get("interface_specs", [])},
                 target_files=target_files,
                 file_service=file_service,
                 max_rounds=3,

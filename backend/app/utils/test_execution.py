@@ -19,7 +19,9 @@ async def run_pytest_in_sandbox(
     test_path: str | list[str],
     timeout: int = 120,
     extra_args: str = "-v --tb=short --color=no",
-    log_callback: Optional[Callable[[str, str], Any]] = None
+    log_callback: Optional[Callable[[str, str], Any]] = None,
+    *,
+    bound_container_time: bool = False,
 ) -> Dict[str, Any]:
     """
     在沙箱中运行 pytest
@@ -48,10 +50,12 @@ async def run_pytest_in_sandbox(
         paths = [test_path] if isinstance(test_path, str) else test_path
         args = ["python", "-m", "pytest", "-p", "no:cacheprovider", *shlex.split(extra_args),
                 "--", *(workspace_path(path) for path in paths)]
+        if bound_container_time:
+            args = ["timeout", "-k", "2s", f"{timeout}s", *args]
         exec_result = await sandbox_manager.exec(
             pipeline_id,
             "cd /workspace && PYTHONPATH=/workspace/backend " + shlex.join(args),
-            timeout=timeout, unprivileged=True,
+            timeout=timeout + (4 if bound_container_time else 0), unprivileged=True,
         )
 
         logs = exec_result.stdout + "\n" + exec_result.stderr

@@ -25,6 +25,23 @@ from app.core.resilience import RetryExecutor, ResilienceManager, RetryConfig, C
 logger = logging.getLogger(__name__)
 
 
+def usage_value(data: Any, key: str, default=None) -> Any:
+    return data.get(key, default) if isinstance(data, dict) else getattr(data, key, default)
+
+
+def get_cached_tokens(usage: Any) -> int:
+    """Normalize provider aliases without adding duplicate counts."""
+    details = usage_value(usage, "prompt_tokens_details")
+    input_details = usage_value(usage, "input_tokens_details")
+    values = (
+        usage_value(details, "cached_tokens"), usage_value(details, "cache_read_tokens"),
+        usage_value(input_details, "cached_tokens"),
+        usage_value(usage, "cached_tokens"), usage_value(usage, "cache_read_tokens"),
+        usage_value(usage, "cache_read_input_tokens"), usage_value(usage, "prompt_cache_hit_tokens"),
+    )
+    return max((value for value in values if type(value) is int and value >= 0), default=0)
+
+
 class LLMProvider(ABC):
     """
     LLM Provider 接口
@@ -195,7 +212,8 @@ class OpenAICompatibleProvider(LLMProvider):
                 return {
                     "content": reasoning_content,
                     "input_tokens": response.usage.prompt_tokens if response.usage else 0,
-                    "output_tokens": response.usage.completion_tokens if response.usage else 0
+                    "output_tokens": response.usage.completion_tokens if response.usage else 0,
+                    "cached_tokens": get_cached_tokens(response.usage)
                 }
             raise LLMCallError(f"LLM 返回空内容 (finish_reason: {response.choices[0].finish_reason})")
 
@@ -221,7 +239,8 @@ class OpenAICompatibleProvider(LLMProvider):
         return {
             "content": response.choices[0].message.content,
             "input_tokens": input_tokens,
-            "output_tokens": output_tokens
+            "output_tokens": output_tokens,
+            "cached_tokens": get_cached_tokens(response.usage),
         }
 
     async def call(

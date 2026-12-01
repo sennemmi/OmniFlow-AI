@@ -13,6 +13,9 @@ import asyncio
 import json
 import time
 import traceback
+from contextlib import asynccontextmanager
+from functools import lru_cache
+from typing import AsyncContextManager, Protocol
 import psutil
 from datetime import datetime
 from typing import Dict, Optional, Tuple, Any, List
@@ -20,6 +23,8 @@ from collections import deque
 from dataclasses import dataclass, field
 
 import structlog
+
+from app.core.config import settings
 
 MAX_BUFFER_SIZE = 500
 BUFFER_TTL_SECONDS = 3600
@@ -118,37 +123,161 @@ class LogEntry:
         return result
 
 
-async def push_log(pipeline_id: int, level: str, msg: str, stage: str = "", **extra) -> None:
-    """Append once and deliver to each subscriber without blocking the producer."""
-    global _latest_seq
-    buffer = _get_buffer(pipeline_id)
-    entry = LogEntry(
-        ts=datetime.now().strftime("%H:%M:%S"),
-        level=level,
-        msg=msg,
-        stage=stage,
-        source=extra.pop("source", "backend"),
-        extra=extra or None,
-    )
-    seq = buffer.next_seq
-    try:
-        payload = json.dumps({**entry.to_dict(), "seq": seq}, ensure_ascii=False)
-    except (TypeError, ValueError):
-        logger.exception("sse_log_serialization_failed", pipeline_id=pipeline_id)
-        return
+class LogReader(Protocol):
+    async def get(self) -> BufferedLog | None: ...
 
-    log = BufferedLog(seq, payload)
-    buffer.next_seq += 1
-    _latest_seq = max(_latest_seq, seq)
-    buffer.last_activity = time.monotonic()
-    buffer.history.append(log)
-    for queue in tuple(buffer.subscribers):
-        if queue.full():
-            # A slow consumer must reconnect using its last processed ID.
+
+class EventStore(Protocol):
+    async def append(self, pipeline_id: int, payload: dict) -> None: ...
+    def listen(self, pipeline_id: int, cursor: int | None) -> AsyncContextManager[
+        tuple[LogReader, tuple[BufferedLog, ...], bool]
+    ]: ...
+    async def delete(self, pipeline_id: int) -> None: ...
+
+
+class MemoryEventStore:
+    async def append(self, pipeline_id: int, payload: dict) -> None:
+        global _latest_seq
+        buffer = _get_buffer(pipeline_id)
+        seq = buffer.next_seq
+        log = BufferedLog(seq, json.dumps({**payload, "seq": seq}, ensure_ascii=False))
+        buffer.next_seq += 1
+        _latest_seq = max(_latest_seq, seq)
+        buffer.last_activity = time.monotonic()
+        buffer.history.append(log)
+        for queue in tuple(buffer.subscribers):
+            if queue.full():
+                unsubscribe(buffer, queue)
+                _disconnect(queue)
+            else:
+                queue.put_nowait(log)
+
+    @asynccontextmanager
+    async def listen(self, pipeline_id: int, cursor: int | None):
+        buffer, queue, replay, gap = subscribe(pipeline_id, cursor)
+        try:
+            yield queue, replay, gap
+        finally:
             unsubscribe(buffer, queue)
-            _disconnect(queue)
-        else:
-            queue.put_nowait(log)
+
+    async def delete(self, pipeline_id: int) -> None:
+        remove_buffer(pipeline_id)
+
+
+# Allocate ordered, JS-safe integer IDs atomically across workers. Publish only
+# after appending. The stream remains the source of truth for every subscriber.
+REDIS_APPEND = """
+local raw = redis.call('GET', KEYS[2])
+if not raw then
+    local current = redis.call('TIME')
+    raw = string.format('%.0f', current[1] * 1000000 + current[2])
+    redis.call('SET', KEYS[2], raw)
+end
+local seq = string.format('%.0f', redis.call('INCR', KEYS[2]))
+redis.call('XADD', KEYS[1], 'MAXLEN', ARGV[1], seq .. '-0', 'payload', ARGV[2])
+redis.call('PUBLISH', KEYS[3], seq)
+return seq
+"""
+
+REDIS_DELETE = """
+redis.call('DEL', KEYS[1], KEYS[2])
+redis.call('PUBLISH', KEYS[3], 'deleted')
+"""
+
+
+class RedisLogReader:
+    def __init__(self, store, key: str, pubsub, cursor: int | None):
+        self.store = store
+        self.key = key
+        self.pubsub = pubsub
+        self.cursor = cursor
+        self.pending = deque()
+
+    async def get(self) -> BufferedLog | None:
+        while not self.pending:
+            rows = await self.store.replay(self.key, self.cursor)
+            if rows:
+                if self.cursor is not None and rows[0].seq > self.cursor + 1:
+                    return None  # Reconnect to report the replay gap.
+                self.pending.extend(rows)
+                break
+            # Periodic stream reads recover notifications lost during Pub/Sub reconnects.
+            notice = await self.pubsub.get_message(ignore_subscribe_messages=True, timeout=0.1)
+            if notice and notice["data"] in {"deleted", b"deleted"}:
+                return None
+        event = self.pending.popleft()
+        self.cursor = event.seq
+        return event
+
+
+class RedisStreamEventStore:
+    def __init__(self, client, max_entries: int = MAX_BUFFER_SIZE):
+        self.client = client
+        self.max_entries = max_entries
+
+    @staticmethod
+    def keys(pipeline_id: int) -> tuple[str, str, str]:
+        # A shared hash tag keeps each pipeline's keys on one Redis Cluster slot.
+        prefix = f"omniflow:sse:{{{pipeline_id}}}"
+        return f"{prefix}:events", f"{prefix}:seq", f"{prefix}:live"
+
+    async def append(self, pipeline_id: int, payload: dict) -> None:
+        await self.client.eval(
+            REDIS_APPEND, 3, *self.keys(pipeline_id), self.max_entries,
+            json.dumps(payload, ensure_ascii=False),
+        )
+
+    async def replay(self, key: str, cursor: int | None) -> tuple[BufferedLog, ...]:
+        rows = await self.client.xrange(key, min="-" if cursor is None else f"({cursor}-0")
+        events = []
+        for stream_id, fields in rows:
+            stream_id = stream_id.decode() if isinstance(stream_id, bytes) else stream_id
+            seq = int(stream_id.partition("-")[0])
+            data = json.loads(fields["payload"] if "payload" in fields else fields[b"payload"])
+            events.append(BufferedLog(seq, json.dumps({**data, "seq": seq}, ensure_ascii=False)))
+        return tuple(events)
+
+    @asynccontextmanager
+    async def listen(self, pipeline_id: int, cursor: int | None):
+        key, _, channel = self.keys(pipeline_id)
+        async with self.client.pubsub() as pubsub:
+            await pubsub.subscribe(channel)
+            replay = await self.replay(key, cursor)
+            gap = cursor is not None and bool(replay) and replay[0].seq > cursor + 1
+            reader = RedisLogReader(self, key, pubsub, replay[-1].seq if replay else cursor)
+            yield reader, replay, gap
+
+    async def delete(self, pipeline_id: int) -> None:
+        await self.client.eval(REDIS_DELETE, 3, *self.keys(pipeline_id))
+
+
+@lru_cache(maxsize=1)
+def get_event_store(redis_url: str | None = None) -> EventStore:
+    if redis_url:
+        from redis.asyncio import Redis
+
+        client = Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=2, socket_timeout=3)
+        return RedisStreamEventStore(client)
+    return MemoryEventStore()
+
+
+def listen_logs(pipeline_id: int, cursor: int | None):
+    return get_event_store(settings.SSE_REDIS_URL).listen(pipeline_id, cursor)
+
+
+async def delete_logs(pipeline_id: int) -> None:
+    await get_event_store(settings.SSE_REDIS_URL).delete(pipeline_id)
+
+
+async def push_log(pipeline_id: int, level: str, msg: str, stage: str = "", **extra) -> None:
+    entry = LogEntry(
+        ts=datetime.now().strftime("%H:%M:%S"), level=level, msg=msg, stage=stage,
+        source=extra.pop("source", "backend"), extra=extra or None,
+    )
+    try:
+        await get_event_store(settings.SSE_REDIS_URL).append(pipeline_id, entry.to_dict())
+    except Exception:
+        logger.exception("sse_log_append_failed", pipeline_id=pipeline_id)
 
 
 async def push_thought(pipeline_id: int, agent_name: str, content: str) -> None:

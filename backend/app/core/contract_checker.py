@@ -669,3 +669,37 @@ def load_code_files(file_paths: List[str], base_path: Optional[Path] = None) -> 
             logger.warning(f"无法读取文件 {path}: {e}")
 
     return code_files
+
+
+async def check_workspace_contract(
+    design_output: Dict[str, Any],
+    code: Dict[str, str],
+    tests: Dict[str, str],
+    file_service,
+) -> Dict[str, Any]:
+    """Apply the same InterfaceSpec and router gates to pipeline and inline tests."""
+    from app.core.contract_validator import ContractValidator
+    from app.service.sandbox_workspace import workspace_path
+
+    code = dict(code)
+    specs = design_output.get("interface_specs", [])
+    for spec in specs:
+        module = spec.get("module")
+        if module:
+            path = workspace_path(contract_module_path(module), backend_relative=True)
+            if path not in code:
+                read = await file_service.read_file(path)
+                if read.exists:
+                    code[path] = read.content
+    contract = check_contract_before_test(design_output, code, tests)
+    if contract["success"] and specs:
+        errors = ContractValidator.validate_code_against_contract(
+            [{"file_path": path, "content": content} for path, content in code.items()], specs
+        )
+        main = await file_service.read_file("main.py")
+        if main.exists:
+            errors.extend(ContractValidator.validate_router_registration(main.content, specs))
+        violations = [error for error in errors if not error.startswith("[警告]")]
+        contract = {"success": not violations, "violations": violations,
+                    "warnings": [error for error in errors if error.startswith("[警告]")]}
+    return contract

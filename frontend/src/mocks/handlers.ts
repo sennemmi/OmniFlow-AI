@@ -1,6 +1,6 @@
 import { http, HttpResponse } from 'msw';
 import type {
-  ApiResponse, CodeReviewResponse, DeliveryOutput, Pipeline, PipelineListResponse, PipelineStage, TestingResult,
+  ApiResponse, CodeReviewResponse, DeliveryOutput, HarnessSummary, HarnessTrajectory, Pipeline, PipelineListResponse, PipelineStage, TestingResult,
 } from '@types';
 import { canDeliver } from '@utils/pipelineQuality';
 
@@ -54,9 +54,19 @@ export const failedDelivery: DeliveryOutput = {
   execution_summary: { success: 1, total: 1 }, change_manifest: [...manifest],
 };
 
+const exampleRun: HarnessTrajectory = {
+  tool_calls_count: 14, parallel_read_batches: 3, compaction_count: 2,
+  diagnostics_runs: 2, cached_tokens: 3072, input_tokens: 8192, wall_time_ms: 1260,
+  first_pass_success: true,
+};
+const exampleSummary: HarnessSummary = {
+  ...exampleRun, runs: 1, checked_runs: 1, first_pass_successes: 1,
+};
+
 function makePipeline(id: number, testing: TestingResult, delivery?: DeliveryOutput): Pipeline {
   const stages: PipelineStage[] = [
     { id: id * 10 + 1, name: 'CODING', status: 'success', output_data: {
+      harness: exampleSummary, harness_trajectories: [exampleRun],
       files_count: 1, file_names: [manifest[0].file_path], write_receipts: [...manifest],
     } },
     { id: id * 10 + 2, name: 'UNIT_TESTING', status: testing.test_run_success ? 'success' : 'failed',
@@ -85,6 +95,26 @@ export function createPipelineHandlers() {
   ]);
 
   return [
+    http.get('*/api/v1/system/stats', () => {
+      const values = [...pipelines.values()];
+      return success({
+        cpu_usage: 0, memory_usage: 0, total_pipelines: values.length,
+        running_pipelines: values.filter(p => p.status === 'running').length,
+        completed_pipelines: values.filter(p => p.status === 'success').length,
+        failed_pipelines: values.filter(p => p.status === 'failed').length,
+        avg_duration: null,
+        harness: {
+          tool_calls_count: exampleSummary.tool_calls_count * values.length,
+          parallel_read_batches: exampleSummary.parallel_read_batches * values.length,
+          compaction_count: exampleSummary.compaction_count * values.length,
+          diagnostics_runs: exampleSummary.diagnostics_runs * values.length,
+          cached_tokens: exampleSummary.cached_tokens * values.length,
+          input_tokens: exampleSummary.input_tokens * values.length,
+          wall_time_ms: exampleSummary.wall_time_ms * values.length,
+          runs: values.length, checked_runs: values.length, first_pass_successes: values.length,
+        },
+      });
+    }),
     http.get('*/api/v1/pipelines', () => {
       const items = [...pipelines.values()].map(pipeline => ({
         id: pipeline.id, description: pipeline.description, status: pipeline.status,

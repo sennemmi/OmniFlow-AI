@@ -8,6 +8,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.stats_response import SystemStatsSchema
+from app.core.harness_trajectory import summarize_trajectories
 from app.models.pipeline import Pipeline, PipelineStatus, PipelineStage, StageStatus
 
 
@@ -62,6 +63,10 @@ class SystemStatsService:
         # 平均耗时（计算所有已完成流水线的平均耗时）
         avg_duration = await SystemStatsService._calculate_avg_duration(session)
         
+        stage_outputs = await session.execute(
+            select(PipelineStage.output_data["harness"]).where(PipelineStage.output_data.is_not(None))
+        )
+        harness = summarize_trajectories(row for row in stage_outputs.scalars() if isinstance(row, dict))
         return SystemStatsSchema(
             cpu_usage=cpu_usage,
             memory_usage=memory_usage,
@@ -69,7 +74,8 @@ class SystemStatsService:
             running_pipelines=running_pipelines,
             completed_pipelines=completed_pipelines,
             failed_pipelines=failed_pipelines,
-            avg_duration=avg_duration
+            avg_duration=avg_duration,
+            harness=harness
         )
 
     @staticmethod

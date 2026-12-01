@@ -25,7 +25,7 @@ def workspace_path(path: str, *, backend_relative: bool = False) -> str:
     if backend_relative:
         while path.startswith("backend/backend/"):
             path = path.removeprefix("backend/")
-        if not path.startswith("backend/"):
+        if not path.startswith(("backend/", "frontend/")):
             path = f"backend/{path}"
     return path
 
@@ -119,3 +119,33 @@ for current, dirs, files in os.walk(root):
         manifest[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
 print(json.dumps(manifest))
 """
+
+
+class WorkspaceCheckout:
+    """Own one private detached checkout and its Git registration."""
+
+    def __init__(self, git, commit: str):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        self.git = git
+        self._closed = False
+        self.commit = commit
+        self.directory = TemporaryDirectory(prefix="omniflow-worktree-")
+        self.path = Path(self.directory.name) / "checkout"
+        try:
+            git.add_worktree(self.path, commit)
+        except BaseException:
+            if self.path.exists():
+                try:
+                    git.remove_worktree(self.path)
+                except Exception:
+                    pass
+            self.directory.cleanup()
+            raise
+
+    def close(self) -> None:
+        if not self._closed:
+            self.git.remove_worktree(self.path)
+            self._closed = True
+        self.directory.cleanup()

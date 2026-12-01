@@ -15,6 +15,7 @@ Agent 工具定义入口
 并通过工具调用执行受控的写入操作。
 """
 
+import asyncio
 import json
 import logging
 from typing import Dict, Any, List, Optional
@@ -25,8 +26,22 @@ from app.agents.project_card_builder import ProjectCardBuilder
 from app.agents.tools_code_apply import CodeApplyTool
 from app.agents.tools_edit import EditToolsExecutor
 from app.core.sse_log_buffer import push_log
+from app.service.diagnostics_service import DiagnosticsService, check_write_diagnostics
+from app.service.sandbox_workspace import GENERATED_TESTS, content_hash, is_read_only, workspace_path
 
 logger = logging.getLogger(__name__)
+
+
+READ_ONLY_TOOLS = frozenset({
+    "glob", "grep", "read_file", "read_chunk", "grep_ast", "semantic_search",
+    "get_diagnostics", "find_symbol_references",
+})
+EDIT_TOOLS = frozenset({"replace_lines", "code_apply", "func_replace", "insert_after", "delete_lines", "write_file"})
+
+
+def tool_definition(name, description, properties, required):
+    return {"type": "function", "function": {"name": name, "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required}}}
 
 
 class AgentTools:
@@ -42,6 +57,8 @@ class AgentTools:
         self.project_path = project_path
         self.__file_service = file_service  # 使用双下划线避免与 property 冲突
         self._pipeline_id = pipeline_id
+        self.interface_specs = None
+        self.diagnostics = DiagnosticsService(project_path, file_service)
         self._agent_role = agent_role  # Agent 角色，用于权限控制
 
     # =====================================================================
@@ -481,7 +498,135 @@ class AgentTools:
                 }
             })
 
+        file_arg = {"type": "string", "description": "Workspace-relative source file"}
+        tools.extend([
+            tool_definition("get_diagnostics", "Read compiler and lint diagnostics.", {"file_path": file_arg}, ["file_path"]),
+            tool_definition("find_symbol_references", "Locate Python AST references in a source file.",
+                            {"file_path": file_arg, "symbol": {"type": "string"}}, ["file_path", "symbol"]),
+        ])
+        if self._agent_role == "architect":
+            tools = [tool for tool in tools if tool["function"]["name"] in READ_ONLY_TOOLS]
+        if self._agent_role in {"coder", "repairer"} and self._sandbox_mode:
+            tools.extend([
+                tool_definition("run_check", "Run syntax, lint/type checks, or generated tests inside the sandbox.",
+                                {"kind": {"type": "string", "enum": ["syntax", "lint", "test"]},
+                                 "file_path": file_arg}, ["kind"]),
+                tool_definition("write_file", "Write sandbox source using a read_token, or null to create a new file.",
+                                {"file_path": file_arg, "content": {"type": "string"},
+                                 "expected_hash": {"type": ["string", "null"]}},
+                                ["file_path", "content", "expected_hash"]),
+            ])
         return tools
+
+    async def run_check(self, kind: str, file_path: str = "") -> dict:
+        if kind in {"syntax", "lint"}:
+            if kind == "syntax" and not file_path.endswith(".py"):
+                return await self.diagnostics.run(file_path)
+            return await self.diagnostics.run(file_path, external=kind == "lint")
+        if kind != "test" or not self._sandbox_mode:
+            raise ValueError("A sandbox-generated test target is required")
+        return await self._check_generated_tests(file_path or GENERATED_TESTS)
+
+    async def _check_generated_tests(self, target: str) -> dict:
+        from app.core.contract_checker import check_workspace_contract
+        from app.service.sandbox_manager import sandbox_manager
+        from app.utils.file_operation_utils import read_workspace_files
+        from app.utils.test_execution import run_pytest_in_sandbox
+
+        path = workspace_path(target, backend_relative=True)
+        if path != GENERATED_TESTS and not path.startswith(f"{GENERATED_TESTS}/"):
+            raise ValueError("Inline pytest is limited to generated tests")
+        pid = self._file_service.pipeline_id
+        info = sandbox_manager.get_info(pid)
+        if info is None or info.write_violations or await sandbox_manager.protected_snapshot(pid) != info.protected_baseline:
+            raise ValueError("Protected workspace verification failed")
+        manifest = sandbox_manager.change_manifest(pid)
+        files = await read_workspace_files((entry["file_path"] for entry in manifest), self._file_service)
+        if {file["file_path"]: file["new_hash"] for file in files} != {
+            entry["file_path"]: entry["new_hash"] for entry in manifest
+        }:
+            raise ValueError("Workspace differs from verified writes")
+        code, tests = {}, {}
+        for file in files:
+            location = file["file_path"]
+            target_files = tests if location.startswith(f"{GENERATED_TESTS}/") else code
+            target_files[location] = file["content"]
+        contract = await check_workspace_contract(
+            {"interface_specs": self.interface_specs or []}, code, tests, self._file_service,
+        )
+        if not contract["success"]:
+            return {"success": False, "diagnostics_checked": True, "contract_check": contract}
+        targets = sorted(file for file in tests if file == path or file.startswith(f"{path}/"))
+        if not targets:
+            return {"success": False, "error": "No verified generated tests match the requested path"}
+        if sandbox_manager.change_manifest(pid) != manifest:
+            return {"success": False, "error": "Workspace changed before checks"}
+        result = await run_pytest_in_sandbox(
+            pipeline_id=pid, test_path=targets, timeout=120, bound_container_time=True,
+        )
+        if (sandbox_manager.change_manifest(pid) != manifest or info.write_violations
+                or await sandbox_manager.protected_snapshot(pid) != info.protected_baseline):
+            return {"success": False, "diagnostics_checked": True, "error": "Workspace changed during checks"}
+        return {**result, "diagnostics_checked": True}
+
+    async def _execute_verified_edit(self, name: str, arguments: dict, pipeline_id: int | None) -> dict:
+        path = workspace_path(arguments["file_path"], backend_relative=True)
+        if is_read_only(path):
+            # Use the file service to record the denied write for the pipeline audit.
+            return await self._file_service.write_file(path, "", expected_hash=None)
+        if self._agent_role == "coder" and "tests" in path.lower().split("/"):
+            return {"success": False, "error": "Generated tests belong to the testing branch"}
+        if name == "write_file":
+            content = arguments["content"]
+            expected = arguments["expected_hash"]
+            if not isinstance(content, str) or (
+                expected is not None and expected != self.get_read_token(arguments["file_path"])
+            ):
+                raise ValueError("A current read_token or null for a new file is required")
+        elif name == "replace_lines":
+            data = json.loads(await self.replace_lines(**arguments, pipeline_id=pipeline_id))
+            if not data.get("written") or not path.endswith((".ts", ".tsx")):
+                return data
+            return await self._include_ts_diagnostics(path, data)
+        else:
+            before = await self._file_service.read_file(path)
+            if not before.exists:
+                raise ValueError(before.error or f"File not found: {path}")
+            expected = content_hash(before.content)
+            if name == "code_apply":
+                from app.utils.file_operation_utils import replace_unique
+                search = arguments["search_block"]
+                content = replace_unique(before.content, search, arguments["replace_block"])
+                if content is None:
+                    detail = {}
+                    if search.strip():
+                        detail = json.loads(CodeApplyTool.execute(path, search, arguments["replace_block"], before.content))
+                    detail.pop("new_content", None)
+                    return {**detail, "success": False, "error": "Search block must match exactly once"}
+            else:
+                executor = EditToolsExecutor(file_service=self._file_service)
+                edited = json.loads(await executor.execute(name, arguments, before.content, path))
+                if not edited["success"]:
+                    return edited
+                content = edited["new_content"]
+
+        rows = check_write_diagnostics(path, content)
+        if rows:
+            return {**self.diagnostics.result(rows, "python"), "file_path": path, "written": False}
+        receipt = await self._file_service.write_file(path, content, expected_hash=expected)
+        if not receipt["success"]:
+            return receipt
+        receipt.update(written=True, diagnostics_checked=path.endswith(".py"), diagnostics=rows)
+        return await self._include_ts_diagnostics(path, receipt) if path.endswith((".ts", ".tsx")) else receipt
+
+    async def _include_ts_diagnostics(self, path: str, receipt: dict) -> dict:
+        try:
+            check = await self.diagnostics.run(path)
+        except (ValueError, OSError) as exc:
+            return {**receipt, "diagnostics_error": str(exc)}
+        return {**receipt, "diagnostics": check.get("diagnostics", []),
+                "diagnostics_checked": check.get("diagnostics_checked", False),
+                "check_passed": check["success"], "diagnostics_error": check.get("error")}
 
     async def install_dependency(self, package_name: str) -> str:
         """
@@ -560,11 +705,7 @@ class AgentTools:
             from app.utils.test_execution import run_pytest_in_sandbox
 
             # 运行测试
-            test_result = await run_pytest_in_sandbox(
-                pipeline_id=pipeline_id,
-                test_path=test_path,
-                timeout=120,
-            )
+            test_result = await self._check_generated_tests(test_path)
 
             # 提取关键信息
             success = test_result.get("success", False)
@@ -577,6 +718,7 @@ class AgentTools:
             failed_tests = re.findall(r'FAILED\s+(\S+)', logs)
 
             result = {
+                **{key: test_result[key] for key in ("diagnostics_checked", "contract_check") if key in test_result},
                 "success": success,
                 "passed": passed_count,
                 "failed": failed_count,
@@ -600,6 +742,23 @@ class AgentTools:
             })
 
     async def execute_tool(self, tool_name: str, arguments: Dict[str, Any], pipeline_id: Optional[int] = None) -> str:
+        try:
+            if tool_name == "get_diagnostics":
+                return json.dumps(await self.diagnostics.run(arguments["file_path"]))
+            if tool_name == "find_symbol_references":
+                references = await self.diagnostics.find_symbol_references(arguments["file_path"], arguments["symbol"])
+                return json.dumps({"success": True, "matches": references})
+            can_edit = self._sandbox_mode and self._agent_role in {"coder", "repairer"}
+            if tool_name == "run_check" and can_edit:
+                return json.dumps(await self.run_check(**arguments))
+            if tool_name in EDIT_TOOLS:
+                if self._agent_role == "architect":
+                    raise ValueError("Architect tools are read-only")
+                if can_edit:
+                    return json.dumps(await self._execute_verified_edit(tool_name, arguments, pipeline_id))
+        except (ValueError, OSError, TypeError, KeyError, SyntaxError) as exc:
+            return json.dumps({"success": False, "error": str(exc)})
+
         sync_tool_map = {
             "glob": self.glob,
             "grep": self.grep,
@@ -619,7 +778,7 @@ class AgentTools:
             try:
                 if pipeline_id:
                     await push_log(pipeline_id, "info", f"🔧 调用工具: {tool_name} - {arguments}", stage="CODING")
-                result = tool_func(**arguments)
+                result = await asyncio.to_thread(tool_func, **arguments)
                 if pipeline_id:
                     result_data = json.loads(result)
                     if result_data.get("success", True):

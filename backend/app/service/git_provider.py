@@ -139,6 +139,27 @@ class GitProviderService:
         except Exception as e:
             raise GitProviderError(f"Git 命令执行异常: {e}")
 
+    def resolve_baseline(self, revision: str | None = None) -> str | None:
+        root = self._run_git_command(["rev-parse", "--show-toplevel"], check=False)
+        if not root.success or Path(root.stdout.strip()).resolve() != Path(self.repo_path):
+            if revision is not None:
+                raise GitProviderError("An explicit baseline requires a Git repository root")
+            return None
+        commit = self._run_git_command(
+            ["rev-parse", "--verify", "--end-of-options", f"{revision or 'HEAD'}^{{commit}}"],
+            check=revision is not None,
+        )
+        return commit.stdout.strip() if commit.success else None
+
+    def add_worktree(self, path: Path, commit: str) -> None:
+        self._run_git_command([
+            "-c", f"core.hooksPath={path.parent / 'no-hooks'}",
+            "worktree", "add", "--detach", "--", str(path), commit,
+        ])
+
+    def remove_worktree(self, path: Path) -> None:
+        self._run_git_command(["worktree", "remove", "--force", "--", str(path)])
+
     def read_blob(self, revision_path: str) -> Optional[bytes]:
         result = subprocess.run(
             ["git", "cat-file", "blob", revision_path],

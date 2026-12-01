@@ -4,6 +4,7 @@ OmniFlowAI 核心配置模块
 遵循 '以状态管理为荣' 原则，所有可配置项集中管理。
 """
 from pathlib import Path
+from pydantic import Field
 from pydantic_settings import BaseSettings
 from typing import Optional, List
 
@@ -33,6 +34,17 @@ class Config(BaseSettings):
 
     # 沙箱测试功能开关（默认启用）
     SANDBOX_TEST_ENABLED: bool = True
+    SANDBOX_GIT_WORKTREE: bool = True
+    SSE_REDIS_URL: Optional[str] = None
+
+    HARNESS_MAX_TOOL_CALLS: int = Field(default=32, ge=1)
+    HARNESS_OUTPUT_TOKENS: int = Field(default=8192, ge=1)
+    HARNESS_CONTEXT_CHARS: int = Field(default=100_000, ge=1)
+    HARNESS_CONTEXT_TOKENS: int = Field(default=24_000, ge=1)
+    HARNESS_CONTEXT_WINDOW_TOKENS: int = Field(default=64_000, ge=1)
+    HARNESS_CONTEXT_KEEP_ROUNDS: int = Field(default=3, ge=1)
+    HARNESS_NO_PROGRESS_ROUNDS: int = Field(default=3, ge=1)
+    HARNESS_LLM_TIMEOUT_SECONDS: int = Field(default=180, ge=1)
 
     # ============================================
     # AI 模型配置

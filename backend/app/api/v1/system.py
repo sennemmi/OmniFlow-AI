@@ -86,6 +86,7 @@ class SystemStatsData(BaseModel):
         description="失败流水线数量",
         example=10
     )
+    harness: dict[str, int] = Field(default_factory=dict)
     avg_duration: Optional[float] = Field(
         default=0.0,
         description="平均耗时（秒）",
@@ -135,7 +136,8 @@ async def get_system_stats(
                 running_pipelines=stats.running_pipelines,
                 completed_pipelines=stats.completed_pipelines,
                 failed_pipelines=stats.failed_pipelines,
-                avg_duration=stats.avg_duration
+                avg_duration=stats.avg_duration,
+                harness=stats.harness
             ).model_dump(),
             error=None,
             request_id=request_id

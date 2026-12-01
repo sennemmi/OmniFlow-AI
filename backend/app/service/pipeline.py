@@ -24,7 +24,8 @@ from app.core.timezone import now
 
 from app.core.logging import info, warning, op_logger, error
 from app.core.config import settings
-from app.core.sse_log_buffer import push_log, remove_buffer
+from app.core.sse_log_buffer import push_log, delete_logs
+from app.core.harness_trajectory import active_trajectories, summarize_trajectories
 from app.core.database import async_session_factory
 from app.models.pipeline import (
     Pipeline, PipelineRead, PipelineStatus,
@@ -897,8 +898,7 @@ class PipelineService:
         """Check and test the workspace versions that can be reviewed and delivered."""
         import ast
 
-        from app.core.contract_checker import check_contract_before_test, contract_module_path
-        from app.core.contract_validator import ContractValidator
+        from app.core.contract_checker import check_workspace_contract
         from app.service.layered_test_runner import LayeredTestRunner
         from app.service.repair_service import repair_service
         from app.service.sandbox_file_service import get_sandbox_file_service
@@ -956,26 +956,7 @@ class PipelineService:
             test_files = await read_workspace_files(sorted(test_paths), file_service)
             code = {file["file_path"]: file["content"] for file in code_files}
             tests = {file["file_path"]: file["content"] for file in test_files}
-            specs = design_output.get("interface_specs", [])
-            for spec in specs:
-                module = spec.get("module")
-                if module:
-                    path = workspace_path(contract_module_path(module), backend_relative=True)
-                    if path not in code:
-                        read = await file_service.read_file(path)
-                        if read.exists:
-                            code[path] = read.content
-            contract = check_contract_before_test(design_output, code, tests)
-            if contract["success"] and specs:
-                errors = ContractValidator.validate_code_against_contract(
-                    [{"file_path": path, "content": content} for path, content in code.items()], specs
-                )
-                main = await file_service.read_file("main.py")
-                if main.exists:
-                    errors.extend(ContractValidator.validate_router_registration(main.content, specs))
-                violations = [error for error in errors if not error.startswith("[警告]")]
-                contract = {"success": not violations, "violations": violations,
-                            "warnings": [error for error in errors if error.startswith("[警告]")]}
+            contract = await check_workspace_contract(design_output, code, tests, file_service)
             if not contract["success"] and contract.get("type") != "test_import_violation":
                 return failed("contract_failure", "\n".join(contract["violations"]))
 
@@ -1167,7 +1148,12 @@ class PipelineService:
                 if not result["success"] and not (sandbox and sandbox.write_violations):
                     raise RuntimeError(result["message"])
 
-            test_result = await PipelineService._run_tests_after_gather(pipeline_id)
+            test_traces = []
+            trace_token = active_trajectories.set(test_traces)
+            try:
+                test_result = await PipelineService._run_tests_after_gather(pipeline_id)
+            finally:
+                active_trajectories.reset(trace_token)
             if await PipelineService._check_pipeline_terminated(pipeline_id):
                 return
 
@@ -1195,6 +1181,12 @@ class PipelineService:
                     "test_files": test_result.get("test_files", previous.get("test_files", [])),
                 }
                 stage.output_data = {**(stage.output_data or {}), "testing_result": current}
+                if test_traces:
+                    records = [*stage.output_data.get("harness_trajectories", []), *test_traces]
+                    stage.output_data = {
+                        **stage.output_data, "harness_trajectories": records,
+                        "harness": summarize_trajectories(records),
+                    }
                 stage.status = StageStatus.SUCCESS if current["test_run_success"] else StageStatus.FAILED
                 await session.commit()
 
@@ -1418,12 +1410,13 @@ class PipelineService:
             except Exception as e:
                 info(f"停止 Sandbox 时出错（非关键）: {str(e)}", pipeline_id=pipeline_id)
 
-            # 3. 清理日志缓冲区
-            remove_buffer(pipeline_id)
-
-            # 4. 删除 Pipeline（级联删除 Stages）
+            # Delete persisted state before retiring the shared event stream.
             await PipelineRepository.delete(pipeline_id, session)
             await session.commit()
+            try:
+                await delete_logs(pipeline_id)
+            except Exception as exc:
+                warning(f"Pipeline log cleanup failed: {exc}", pipeline_id=pipeline_id)
 
             info("Pipeline 已删除", pipeline_id=pipeline_id)
             op_logger.log_pipeline_delete(pipeline_id=pipeline_id)

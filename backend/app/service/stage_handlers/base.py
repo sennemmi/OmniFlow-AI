@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import settings
+from app.core.harness_trajectory import active_trajectories, summarize_trajectories
 from app.core.sse_log_buffer import push_error_details, push_stage_start, push_stage_complete
 from app.models.pipeline import StageName, PipelineStatus
 from app.utils.agent_debug_utils import get_agent_debugger
@@ -294,6 +295,14 @@ class StageHandler(ABC):
             StageResult: Execution result
         """
         start_time = time.perf_counter()
+        traces = []
+        token = active_trajectories.set(traces)
+
+        def attach(result: StageResult) -> None:
+            if traces:
+                summary = summarize_trajectories(traces)
+                result.metrics["harness"] = summary
+                result.output_data = {**(result.output_data or {}), "harness": summary, "harness_trajectories": traces}
         
         try:
             # 1. Preparation phase - with logging
@@ -304,6 +313,7 @@ class StageHandler(ABC):
             result = await self.execute(context)
             
             # 3. Completion phase
+            attach(result)
             await self.complete(context, result)
             
             # Log stage completion
@@ -333,5 +343,8 @@ class StageHandler(ABC):
             )
             
             result = await self.handle_error(context, e)
+            attach(result)
             await self.complete(context, result)
             return result
+        finally:
+            active_trajectories.reset(token)

@@ -7,15 +7,17 @@ AgentTools 核心实现
 2. Sandbox 模式：通过 SandboxFileService 操作容器内文件
 """
 
-import ast
 import json
 import logging
 import re
+import shlex
 import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from app.service.code_executor import CodeExecutorService
+from app.service.diagnostics_service import local_workspace_file
+from app.service.sandbox_workspace import workspace_path
 from app.core.sse_log_buffer import push_log
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,8 @@ class AgentToolsCore:
 
     def glob(self, pattern: str, max_results: int = 20) -> str:
         try:
+            pattern = workspace_path(pattern)
+            max_results = min(200, max(1, int(max_results)))
             if self._sandbox_mode:
                 return self._glob_sandbox(pattern, max_results)
             return self._glob_local(pattern, max_results)
@@ -50,47 +54,25 @@ class AgentToolsCore:
         from app.service.sandbox_manager import sandbox_manager
 
         try:
-            # project_path (backend) 挂载到 /workspace，所以直接使用 /workspace
-            # 【修复】循环替换所有 backend/ 前缀，避免路径重复
-            clean_pattern = pattern
-            while clean_pattern.startswith('backend/') or clean_pattern.startswith('backend\\'):
-                clean_pattern = clean_pattern.replace('backend/', '', 1).replace('backend\\', '', 1)
-            clean_pattern = clean_pattern.lstrip('/')
-            WORKSPACE_ROOT = '/workspace'
-
-            # 【修复】使用更可靠的查找策略
-            if '**' in clean_pattern:
-                # 对于递归模式，提取目录前缀和文件模式
-                parts = clean_pattern.split('**', 1)
-                if parts[0] and parts[0].strip('/'):
-                    # 有特定目录前缀，如 app/**/*.py -> app
-                    base_dir = f"{WORKSPACE_ROOT}/{parts[0].strip('/')}"
-                else:
-                    # 无特定目录前缀，如 **/*.py，限制在 backend 目录下查找
-                    base_dir = f"{WORKSPACE_ROOT}/backend"
-                
-                # 提取文件模式（如 *.py）
-                file_pattern = parts[1].lstrip('/').replace('**/', '').replace('**', '') if len(parts) > 1 else '*'
-                
-                # 【关键修复】使用 -name 支持递归匹配
-                # find 的 -name 在递归模式下会匹配所有子目录中的文件
-                if ',' in file_pattern:
-                    # 处理多扩展名，如 *.py,*.txt
-                    exts = file_pattern.split(',')
-                    name_conditions = ' -o '.join([f"-name '{ext.strip()}'" for ext in exts])
-                    cmd = f"find {base_dir} -maxdepth 5 -type f ( {name_conditions} ) 2>/dev/null | head -{max_results}"
-                else:
-                    # 单扩展名
-                    cmd = f"find {base_dir} -maxdepth 5 -name '{file_pattern}' -type f 2>/dev/null | head -{max_results}"
+            root = "/workspace"
+            path = workspace_path(pattern, backend_relative=True)
+            if "**" in path:
+                prefix, _, tail = path.partition("**")
+                base = f"{root}/{prefix.rstrip('/')}"
+                pattern = tail.removeprefix("/").replace("**/", "") or "*"
+                depth = "5"
             else:
-                dir_path = WORKSPACE_ROOT
-                file_pattern = clean_pattern
-                if '/' in clean_pattern:
-                    parts = clean_pattern.rsplit('/', 1)
-                    dir_path = f"{WORKSPACE_ROOT}/{parts[0]}"
-                    file_pattern = parts[1]
-                # 非递归模式，只搜索指定目录
-                cmd = f"find {dir_path} -maxdepth 1 -name '{file_pattern}' -type f 2>/dev/null | head -{max_results}"
+                dirname, _, pattern = path.rpartition("/")
+                base = f"{root}/{dirname}"
+                depth = "1"
+
+            names = []
+            for candidate in pattern.split(","):
+                if names:
+                    names.append("-o")
+                names.extend(["-name", candidate.strip()])
+            cmd = shlex.join(["find", base, "-maxdepth", depth, "-type", "f", "(", *names, ")"])
+            cmd += f" 2>/dev/null | head -n {max_results}"
 
             try:
                 loop = asyncio.get_running_loop()
@@ -107,7 +89,7 @@ class AgentToolsCore:
             if exec_result.exit_code == 0:
                 for line in exec_result.stdout.strip().split('\n'):
                     if line:
-                        rel_path = line.replace(f'{WORKSPACE_ROOT}/', '')
+                        rel_path = line.removeprefix(f'{root}/')
                         matches.append(rel_path)
 
             result = {"pattern": pattern, "matches": matches[:max_results], "count": len(matches[:max_results])}
@@ -119,7 +101,7 @@ class AgentToolsCore:
 
     def _glob_local(self, pattern: str, max_results: int) -> str:
         matches = []
-        project_path = Path(self.project_path)
+        project_path = Path(self.project_path).resolve()
         clean_pattern = pattern
         if clean_pattern.startswith('backend/'):
             clean_pattern = clean_pattern[8:]
@@ -132,7 +114,7 @@ class AgentToolsCore:
             glob_iter = project_path.glob(clean_pattern)
 
         for p in glob_iter:
-            if not p.is_file():
+            if not p.is_file() or p.resolve() != p:
                 continue
             if p.name.startswith('.') or '__pycache__' in str(p) or 'node_modules' in str(p):
                 continue
@@ -151,6 +133,8 @@ class AgentToolsCore:
 
     def grep(self, pattern: str, path: str = "", max_results: int = 10) -> str:
         try:
+            path = workspace_path(path) if path not in {"", "."} else ""
+            max_results = min(200, max(1, int(max_results)))
             if self._sandbox_mode:
                 return self._grep_sandbox(pattern, path, max_results)
             return self._grep_local(pattern, path, max_results)
@@ -164,23 +148,11 @@ class AgentToolsCore:
         from app.service.sandbox_manager import sandbox_manager
 
         try:
-            # 【修复】循环替换所有 backend/ 前缀，避免路径重复
-            clean_path = path
-            while clean_path.startswith('backend/') or clean_path.startswith('backend\\'):
-                clean_path = clean_path.replace('backend/', '', 1).replace('backend\\', '', 1)
-            clean_path = clean_path.lstrip('/')
-
-            # 【优化】限制搜索范围，避免全盘扫描
-            if clean_path:
-                # 有特定路径，使用该路径
-                search_dir = f"/workspace/{clean_path}"
-            else:
-                # 无特定路径，限制在 backend 目录下搜索
-                search_dir = "/workspace/backend"
-            
-            escaped_pattern = pattern.replace("'", '\'"\'"\'')
-            # 【优化】添加 --max-count 限制每个文件的匹配数，提高性能
-            cmd = f"grep -rn --include='*.py' --max-count=5 -E '{escaped_pattern}' {search_dir} 2>/dev/null | head -{max_results}"
+            search_dir = "/workspace/" + (workspace_path(path, backend_relative=True) if path else "backend")
+            cmd = shlex.join(["grep", "-Hrn", "--include=*.py", "--include=*.ts", "--include=*.tsx",
+                              "--exclude-dir=.git", "--exclude-dir=node_modules", "--max-count=5",
+                              "-E", "-e", pattern, "--", search_dir])
+            cmd += f" 2>/dev/null | head -n {max_results}"
 
             try:
                 loop = asyncio.get_running_loop()
@@ -215,7 +187,7 @@ class AgentToolsCore:
     def _grep_local(self, pattern: str, path: str, max_results: int) -> str:
         import os
         matches = []
-        project_path = Path(self.project_path)
+        project_path = Path(self.project_path).resolve()
 
         try:
             regex = re.compile(pattern, re.IGNORECASE)
@@ -224,7 +196,7 @@ class AgentToolsCore:
             regex = re.compile(re.escape(pattern), re.IGNORECASE)
 
         if path:
-            search_path = project_path / path
+            search_path = local_workspace_file(project_path, path)
             if not search_path.exists():
                 return json.dumps({"error": f"Path not found: {path}"})
         else:
@@ -244,6 +216,8 @@ class AgentToolsCore:
             return json.dumps({"error": f"Path is neither a file nor a directory: {path}"})
 
         for file_path in files_to_search:
+            if file_path.resolve() != file_path:
+                continue
             rel_path = file_path.relative_to(project_path)
             try:
                 with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -272,6 +246,7 @@ class AgentToolsCore:
 
     def read_file(self, file_path: str, start_line: int = 1, end_line: int = -1) -> str:
         try:
+            file_path = workspace_path(file_path)
             MAX_LINES_PER_READ = 100
             auto_limited = False
             # 【修复】循环替换所有 backend/ 前缀，避免路径重复
@@ -349,7 +324,8 @@ class AgentToolsCore:
             if not read_result.exists:
                 return None, json.dumps({"file": file_path, "error": read_result.error or 'File not found', "exists": False})
             content = read_result.content
-            read_token = f"sandbox_token_{hash(clean_path) % 1000000:06d}"
+            from app.service.sandbox_workspace import content_hash
+            read_token = content_hash(content)
             return content, read_token
         except Exception as e:
             logger.error(f"[read_file] Sandbox 模式读取失败: {e}")
@@ -364,7 +340,8 @@ class AgentToolsCore:
         return read_result.content, read_result.read_token
 
     def get_read_token(self, file_path: str) -> Optional[str]:
-        cache = self._file_cache.get(file_path)
+        from app.service.sandbox_workspace import workspace_path
+        cache = self._file_cache.get(workspace_path(file_path))
         if cache:
             return cache.get("read_token")
         return None
@@ -382,6 +359,7 @@ class AgentToolsCore:
         pipeline_id: Optional[int] = None
     ) -> str:
         try:
+            file_path = workspace_path(file_path)
             # 【修复】循环替换所有 backend/ 前缀，避免路径重复
             clean_path = file_path
             while clean_path.startswith('backend/') or clean_path.startswith('backend\\'):
@@ -404,13 +382,18 @@ class AgentToolsCore:
                     "error": "search_block must match exactly once", "error_type": "search_mismatch",
                 })
 
-            if file_path.endswith('.py'):
-                try:
-                    ast.parse(new_content)
-                except SyntaxError as e:
-                    error_msg = f"替换后代码存在语法错误: {e}"
-                    logger.error(f"[replace_lines] {error_msg}")
-                    return json.dumps({"success": False, "file": file_path, "error": error_msg, "error_type": "syntax_error"})
+            from app.service.diagnostics_service import check_write_diagnostics
+            from app.service.sandbox_workspace import is_read_only
+
+            guarded = workspace_path(file_path, backend_relative=True)
+            if is_read_only(guarded):
+                if self._file_service:
+                    return json.dumps(await self._file_service.write_file(file_path, "", expected_hash=None))
+                return json.dumps({"success": False, "error": f"Read-only workspace path: {guarded}"})
+            rows = check_write_diagnostics(file_path, new_content)
+            if rows:
+                return json.dumps({"success": False, "diagnostics_checked": True, "diagnostics": rows,
+                                   "error_type": "syntax_error", "error": rows[0]["message"]})
 
             if self._file_service:
                 receipt = await self._file_service.write_file(
@@ -419,12 +402,15 @@ class AgentToolsCore:
                 if not receipt.get("success"):
                     return json.dumps(receipt)
             else:
-                full_path = Path(self.project_path) / clean_path
-                full_path.parent.mkdir(parents=True, exist_ok=True)
+                full_path = local_workspace_file(Path(self.project_path).resolve(), clean_path)
+                if content_hash(full_path.read_text(encoding="utf-8")) != content_hash(current_content):
+                    return json.dumps({"success": False, "error": "Workspace file version changed"})
                 full_path.write_text(new_content, encoding="utf-8")
+                receipt = {"old_hash": content_hash(current_content), "new_hash": content_hash(new_content)}
 
+            next_token = content_hash(new_content)
             self._file_cache[file_path] = {
-                "read_token": read_token,
+                "read_token": next_token,
                 "content": new_content,
                 "timestamp": cached.get("timestamp")
             }
@@ -436,8 +422,13 @@ class AgentToolsCore:
             new_lines = replace_block.count('\n') + 1
             logger.info(f"[replace_lines] Successfully replaced {old_lines} lines with {new_lines} lines in {file_path}")
             return json.dumps({
+                **receipt,
                 "success": True,
                 "file": file_path,
+                "written": True,
+                "read_token": next_token,
+                "diagnostics_checked": file_path.endswith(".py"),
+                "diagnostics": [],
                 "lines_changed": {"removed": old_lines, "added": new_lines},
                 "message": f"成功替换 {old_lines} 行为 {new_lines} 行"
             }, ensure_ascii=False)
